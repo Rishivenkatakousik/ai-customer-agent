@@ -63,6 +63,8 @@ function customerSafeMetadata(metadata: MessageMetadata): MessageMetadata {
   return {
     ...(metadata.sources ? { sources: metadata.sources } : {}),
     ...(metadata.interrupt ? { interrupt: metadata.interrupt } : {}),
+    ...(metadata.ticketId ? { ticketId: metadata.ticketId } : {}),
+    ...(metadata.paused ? { paused: true } : {}),
   };
 }
 

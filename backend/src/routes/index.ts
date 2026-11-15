@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { adminRouter } from './admin.js';
 import { authRouter } from './auth.js';
+import { chatRouter } from './chat.js';
 import { conversationsRouter } from './conversations.js';
 import { knowledgeRouter } from './knowledge.js';
 import { ordersRouter } from './orders.js';
@@ -17,6 +18,7 @@ apiRouter.use('/orders', ordersRouter);
 apiRouter.use('/refunds', refundsRouter);
 apiRouter.use('/tickets', ticketsRouter);
 apiRouter.use('/conversations', conversationsRouter);
+apiRouter.use('/chat', chatRouter);
 apiRouter.use('/knowledge', knowledgeRouter);
 apiRouter.use('/admin', adminRouter);
 

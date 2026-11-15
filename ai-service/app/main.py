@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 
-from app.api import health, knowledge
+from app.api import chat, health, knowledge
 from app.api.errors import register_error_handlers
 from app.config import Settings, get_settings
 from app.services.container import Services
@@ -52,6 +52,7 @@ def create_app(*, settings: Settings | None = None, services: Services | None = 
     register_error_handlers(app)
     app.include_router(health.router, prefix="/agent")
     app.include_router(knowledge.router, prefix="/agent")
+    app.include_router(chat.router, prefix="/agent")
     return app
 
 

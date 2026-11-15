@@ -54,6 +54,24 @@ class AskResponse(BaseModel):
     sources: list[Citation]
 
 
+class ChatRequest(ApiModel):
+    conversation_id: UUID
+    message: str = Field(min_length=1, max_length=4000)
+
+
+class ResumeRequest(ApiModel):
+    conversation_id: UUID
+    approved: bool
+
+
+class ConversationState(BaseModel):
+    conversation_id: str
+    exists: bool
+    message_count: int
+    last_intent: str | None
+    pending_approval: dict | None
+
+
 class HealthResponse(BaseModel):
     status: str
     database: str

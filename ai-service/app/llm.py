@@ -27,8 +27,13 @@ def get_chat_model(
     settings: Settings | None = None,
     temperature: float | None = None,
     streaming: bool = False,
+    max_retries: int | None = None,
 ) -> ChatOpenAI:
-    """`chat` writes customer-facing replies; `classifier` does routing and extraction."""
+    """`chat` writes customer-facing replies; `classifier` does routing and extraction.
+
+    Pass `max_retries=0` when something else (e.g. a LangGraph retry policy) already
+    retries the call, so failures are not retried in two places.
+    """
     settings = settings or get_settings()
     model = settings.openai_classifier_model if purpose == "classifier" else settings.openai_chat_model
     if temperature is None:
@@ -39,8 +44,9 @@ def get_chat_model(
         api_key=_api_key(settings),
         temperature=temperature,
         timeout=settings.openai_timeout_seconds,
-        max_retries=settings.openai_max_retries,
+        max_retries=settings.openai_max_retries if max_retries is None else max_retries,
         streaming=streaming,
+        stream_usage=True,  # token counts are reported even when the reply is streamed
     )
 
 

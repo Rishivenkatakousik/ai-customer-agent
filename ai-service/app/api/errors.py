@@ -7,6 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.agents.runner import ConversationBusyError, NoPendingApprovalError
 from app.utils.errors import ConfigurationError
 from app.utils.logging import get_logger
 from app.utils.request_context import get_request_id
@@ -40,6 +41,18 @@ def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(ConfigurationError)
     async def not_configured(_request: Request, exc: ConfigurationError) -> JSONResponse:
         return _envelope(503, "NOT_CONFIGURED", str(exc))
+
+    @app.exception_handler(ConversationBusyError)
+    async def busy(_request: Request, _exc: ConversationBusyError) -> JSONResponse:
+        return _envelope(
+            409, "CONVERSATION_BUSY", "A reply is already being generated for this conversation."
+        )
+
+    @app.exception_handler(NoPendingApprovalError)
+    async def nothing_pending(_request: Request, _exc: NoPendingApprovalError) -> JSONResponse:
+        return _envelope(
+            409, "NO_PENDING_APPROVAL", "There is nothing waiting for approval in this conversation."
+        )
 
     @app.exception_handler(openai.APIError)
     async def openai_error(_request: Request, exc: openai.APIError) -> JSONResponse:

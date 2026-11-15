@@ -56,3 +56,45 @@ async def test_rag_end_to_end_on_the_sample_policies(
 
     off_topic = await answer_question("Who won the 1998 football World Cup?", retriever=retriever, llm=chat)
     assert off_topic.answer == NO_ANSWER and not off_topic.grounded
+
+
+async def test_the_real_classifier_and_reply_writer_work_inside_the_agent(settings, backend):
+    """Structured output, tool binding and streaming against the real models (no backend data needed)."""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from app.agents.graph import build_graph
+    from app.agents.models import build_openai_models
+    from app.agents.runner import AgentRunner
+    from app.agents.state import Intent
+    from tests.agent_helpers import CONVERSATION, USER_TOKEN, StaticRetriever, passage
+
+    models = build_openai_models(settings)
+
+    async def intent_of(text: str) -> str:
+        result = await models.classifier.ainvoke(f"<conversation>\nCustomer: {text}\n</conversation>")
+        return result.intent
+
+    assert await intent_of("What is your refund policy?") == Intent.FAQ
+    assert await intent_of("Where is my order 1004?") == Intent.ORDER_TRACKING
+    assert await intent_of("Please cancel order 1001") == Intent.ORDER_CANCELLATION
+    assert await intent_of("I was charged twice, let me talk to a person") == Intent.HUMAN_ESCALATION
+
+    retriever = StaticRetriever(documents=[passage("You can request a refund within 30 days of delivery.")])
+    runner = AgentRunner(
+        build_graph(models, settings, InMemorySaver()),
+        settings=settings,
+        backend=backend,
+        retriever_factory=lambda: retriever,
+    )
+    events = [
+        e
+        async for e in await runner.send_message(
+            CONVERSATION, "How long do I have to ask for a refund?", USER_TOKEN
+        )
+    ]
+
+    done = events[-1].data
+    assert events[-1].type == "done" and done["error"] is None
+    assert done["intent"] == "FAQ" and "30" in done["message"] and "[1]" in done["message"]
+    assert done["usage"]["prompt_tokens"] > 0
+    assert sum(1 for e in events if e.type == "token") > 1  # the reply was streamed

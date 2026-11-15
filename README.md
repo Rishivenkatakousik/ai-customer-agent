@@ -110,6 +110,7 @@ All responses are JSON: `{ "data": ... }`, lists add `"pagination"`, errors are 
 | Orders | `GET /api/orders`, `GET /api/orders/:id`, `GET /api/orders/:id/tracking`, `GET /api/orders/:id/cancellation-eligibility`, `POST /api/orders/:id/cancel` |
 | Refunds | `GET /api/refunds`, `GET /api/refunds/:id`, `POST /api/refunds` |
 | Tickets | `POST /api/tickets`, `GET /api/tickets`, `GET /api/tickets/:id`, `PATCH /api/tickets/:id` (admin) |
+| Chat | `POST /api/chat`, `POST /api/chat/:id/resume` (both stream server-sent events, see below) |
 | Conversations | `GET /api/conversations`, `GET /api/conversations/:id/messages` |
 | Knowledge (admin) | `POST /api/knowledge/upload`, `GET /api/knowledge/documents`, `POST /api/knowledge/documents/:id/reprocess`, `DELETE /api/knowledge/documents/:id` |
 | Admin | `GET /api/admin/conversations[/:id]`, `GET /api/admin/customers[/:id]`, `GET /api/admin/metrics`, `PATCH /api/admin/refunds/:id` |
@@ -123,6 +124,29 @@ Rules worth knowing:
 - **Internal routes** need the `X-Service-Token` secret, and routes that act for a customer also need a short-lived delegated token signed by the backend. The agent never gets admin rights.
 - **Cancellation**: order is pending or processing, not yet with the carrier, and within `CANCELLATION_WINDOW_HOURS` (default 48). **Refunds**: delivered within `REFUND_WINDOW_DAYS` (default 30) and no refund already open.
 
+### Chat
+
+`POST /api/chat` with `{ "message": "...", "conversationId"?: "<uuid>" }` sends a message (omit `conversationId` to start a conversation). `POST /api/chat/:id/resume` with `{ "approved": true | false }` answers an approval request. Both respond with `text/event-stream`:
+
+| Event | Data | Meaning |
+|---|---|---|
+| `conversation` | `conversationId`, `title`, `status`, `userMessageId` | Always first |
+| `status` | `message` | What the agent is doing ("Looking up order #1004…") |
+| `token` | `text` | The reply as it is written; append the pieces |
+| `interrupt` | `messageId`, `type`, `order_id`, `items`, `refund_amount`, `summary` | The agent needs the customer's approval |
+| `done` | `messageId`, `message`, `sources`, `awaitingApproval`, `conversationStatus`, `ticketId` | The turn is complete; `message` is the full reply |
+| `error` | `code`, `message` | Sent instead of `done` if the assistant could not answer |
+
+```bash
+curl -N -X POST localhost:4000/api/chat -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"message":"Where is order 1004?"}'
+```
+
+- Requests that can be refused (unknown conversation, invalid body, an approval still pending) get a normal JSON error before any streaming starts.
+- While an approval is pending (`awaiting_approval`) new messages are refused with `409 APPROVAL_PENDING`; the customer has to approve or decline first.
+- Once a conversation is `escalated`, the AI stops replying in it. Further messages are stored for the support team and answered with a fixed note. Resolving the ticket hands the conversation back.
+- Each reply is stored with how it was produced (intent, tools, sources, token counts, latency) for the admin views. Customers only ever receive the reply, its citations and any approval request.
+
 ## AI service (`ai-service/`)
 
 ```
@@ -132,6 +156,7 @@ ai-service/
 │   ├── config.py        settings from the environment
 │   ├── llm.py           the only place OpenAI chat and embedding models are created
 │   ├── api/             HTTP routes, request/response schemas, error envelope
+│   ├── agents/          the LangGraph workflow: state, nodes, routing, prompts, graph, runner
 │   ├── rag/             ingestion (load + split), embeddings, vector store, retriever, grounded QA
 │   ├── tools/           the agent's tools, one file per area
 │   ├── services/        backend client, ingestion pipeline, database pool, shared-object container
@@ -152,11 +177,40 @@ ai-service/
 | Endpoint | Purpose |
 |---|---|
 | `GET /agent/health` | Liveness, database reachability, whether the OpenAI key is set |
+| `POST /agent/chat` | Run the agent on a customer message; streams `status`, `token`, `interrupt`, `done` events |
+| `POST /agent/resume` | Continue a turn that is waiting for the customer's approval |
+| `GET /agent/conversations/{id}` | What the agent holds for a conversation, including a pending approval |
 | `POST /agent/ingest` | Start processing an uploaded document (called by the backend) |
 | `POST /agent/knowledge/search` | Raw retrieval for a query, with scores |
 | `POST /agent/knowledge/ask` | Answer a question from the knowledge base only, with citations |
 
-Everything except health requires the `X-Service-Token` header. The service is meant to be reachable by the backend only.
+Everything except health requires the `X-Service-Token` header, and the chat endpoints also need the customer's delegated token as `Authorization: Bearer`. The service is meant to be reachable by the backend only.
+
+### The agent
+
+```
+START -> classify_intent
+  FAQ                   -> retrieve_knowledge ------------------------------> generate_response
+  ORDER_TRACKING        -> order_lookup -> shipment_lookup -----------------> generate_response
+  ORDER_CANCELLATION    -> order_lookup -> check_eligibility
+                             eligible -> human_approval (pauses for the customer)
+                                           approved -> execute_action ------> generate_response
+                                           declined ------------------------> generate_response
+                             not eligible ----------------------------------> generate_response
+  REFUND_STATUS         -> refund_lookup -----------------------------------> generate_response
+  PRODUCT_INFORMATION,
+  GENERAL_SUPPORT       -> support_agent <-> support_tools (max 3 rounds) --> generate_response
+  HUMAN_ESCALATION,
+  repeated frustration  -> escalate ----------------------------------------> generate_response
+generate_response -> END
+```
+
+- **One model call classifies** the message (intent, order number, search query, frustration) using OpenAI structured outputs. Unclear or low-confidence messages get a clarifying question instead of an action.
+- **Cancelling needs an explicit yes.** `execute_action` can only be reached through `human_approval`, which pauses the run with a LangGraph interrupt. The general-support agent is never given the cancel tool.
+- **State is checkpointed to PostgreSQL** (schema `langgraph`) after every step, keyed by conversation id. That is the agent's memory across turns, and it is why a pending approval survives a restart.
+- **Replies are grounded.** The reply writer may only use what was looked up this turn and the retrieved passages, and cites passages as `[1]`. A policy question with no matching documentation is answered "I don't have that information" without calling a model.
+- **Failures end in a reply, not a hang.** Model calls are retried on transient errors; if a step still fails, the customer gets a fixed apology and the conversation carries on normally afterwards.
+- **The customer's token is never stored.** It travels inside an object in the run config, which LangGraph does not write to checkpoints.
 
 How a document becomes searchable:
 
@@ -174,6 +228,6 @@ The agent's tools (`app/tools/`): `search_knowledge_base`, `list_my_orders`, `ge
 | M0 | Repo and infrastructure | Done |
 | M1 | Node backend: schema, APIs, seed data | Done |
 | M2 | Python AI service: RAG and tools | Done |
-| M3 | LangGraph agent, approval flow, streaming chat | Not started |
+| M3 | LangGraph agent, approval flow, streaming chat | Done |
 | M4 | Frontend | Not started |
 | M5 | Production readiness, evals, deployment | Not started |

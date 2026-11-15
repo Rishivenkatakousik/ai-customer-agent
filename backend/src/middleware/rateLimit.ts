@@ -56,6 +56,15 @@ export const authLimiter = createLimiter({
   message: 'Too many attempts. Please try again in a few minutes.',
 });
 
+/** Chat turns: each one costs model calls, so this is the tightest limit. Use after `authenticate`. */
+export const chatLimiter = createLimiter({
+  name: 'chat',
+  windowMs: 60_000,
+  limit: 20,
+  message: 'You are sending messages too quickly. Please wait a moment.',
+  keyGenerator: byUserOrIp,
+});
+
 /** Knowledge-base uploads (use after `authenticate` so it counts per user). */
 export const uploadLimiter = createLimiter({
   name: 'upload',

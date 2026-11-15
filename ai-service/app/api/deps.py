@@ -23,3 +23,21 @@ def require_service_token(
             status.HTTP_401_UNAUTHORIZED,
             detail={"code": "INVALID_SERVICE_TOKEN", "message": "Invalid service credentials"},
         )
+
+
+def delegated_user_token(authorization: Annotated[str | None, Header()] = None) -> str:
+    """The short-lived token the backend issued for the customer this request is for.
+
+    This service does not (and cannot) verify it. It only passes it back to the backend
+    on tool calls, where it is verified and decides whose data may be touched.
+    """
+    scheme, _, token = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "DELEGATION_REQUIRED", "message": "A delegated user token is required"},
+        )
+    return token.strip()
+
+
+UserTokenDep = Annotated[str, Depends(delegated_user_token)]

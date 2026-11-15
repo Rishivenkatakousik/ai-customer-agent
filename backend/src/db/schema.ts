@@ -204,13 +204,23 @@ export const conversations = pgTable(
 
 /** What the AI service reports about how an assistant message was produced. */
 export type MessageMetadata = {
-  intent?: string;
-  confidence?: number;
+  intent?: string | null;
+  confidence?: number | null;
   toolsUsed?: string[];
-  sources?: { documentId: string; filename: string; page?: number | null; chunkIndex?: number }[];
+  /** Knowledge-base passages the reply cites; `index` is the number used in the text, e.g. [1]. */
+  sources?: { index?: number; documentId: string; filename: string; page?: number | null; chunkIndex?: number | null }[];
   usage?: { promptTokens: number; completionTokens: number };
   latencyMs?: number;
-  interrupt?: Record<string, unknown>;
+  /**
+   * Present on a message that asks the customer to approve an action.
+   * `decision` is added once they answer.
+   */
+  interrupt?: Record<string, unknown> & { decision?: 'approved' | 'declined' };
+  ticketId?: number | null;
+  escalated?: boolean;
+  error?: string | null;
+  /** The AI was not consulted: the conversation is with human support. */
+  paused?: boolean;
   [key: string]: unknown;
 };
 

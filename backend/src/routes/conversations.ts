@@ -5,7 +5,7 @@ import { getActor, paginated } from '../utils/http.js';
 import { parse } from '../utils/validate.js';
 import { paginationQuery, uuidParams } from '../validators/common.js';
 
-/** Read side of conversations. Sending messages lives in routes/chat.ts (Milestone 3). */
+/** Read side of conversations. Sending messages lives in routes/chat.ts. */
 export const conversationsRouter = Router();
 
 conversationsRouter.use(authenticate);

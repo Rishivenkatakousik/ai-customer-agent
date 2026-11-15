@@ -1,18 +1,24 @@
 """Builds and holds the long-lived objects the service shares across requests."""
 
-from collections.abc import Callable
-from dataclasses import dataclass
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from functools import cached_property
 
 from langchain_core.embeddings import Embeddings
 from langchain_core.language_models import BaseChatModel
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from psycopg_pool import AsyncConnectionPool
 
 from app import llm
+from app.agents.graph import build_graph
+from app.agents.models import AgentModels, build_openai_models
+from app.agents.runner import AgentRunner
 from app.config import Settings
 from app.rag.retriever import KnowledgeRetriever
 from app.rag.vector_store import KnowledgeVectorStore
 from app.services.backend_client import BackendClient
+from app.services.checkpointer import create_postgres_checkpointer
 from app.services.database import create_pool
 from app.services.ingestion_service import IngestionService
 
@@ -27,6 +33,13 @@ class Services:
     #: with a clear error only where the key is actually needed. Tests pass fakes.
     embeddings_factory: Callable[[], Embeddings]
     chat_model_factory: Callable[[], BaseChatModel]
+    #: The agent's models and checkpoint store. Defaults: OpenAI and PostgreSQL.
+    agent_models_factory: Callable[[], AgentModels] | None = None
+    checkpointer_factory: Callable[[], Awaitable[BaseCheckpointSaver]] | None = None
+
+    _runner: AgentRunner | None = field(default=None, init=False, repr=False)
+    _runner_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+    _checkpoint_pool: AsyncConnectionPool | None = field(default=None, init=False, repr=False)
 
     @classmethod
     async def create(cls, settings: Settings) -> "Services":
@@ -73,6 +86,30 @@ class Services:
             embeddings_factory=lambda: self.embeddings,
         )
 
+    async def get_runner(self) -> AgentRunner:
+        """The agent, built on first use.
+
+        Building it needs the OpenAI key and the checkpoint tables. Doing that lazily
+        means the service still starts (and serves health and a clear error) when
+        either is missing, and simply works once they are in place.
+        """
+        async with self._runner_lock:
+            if self._runner is None:
+                models = (self.agent_models_factory or (lambda: build_openai_models(self.settings)))()
+                if self.checkpointer_factory is not None:
+                    checkpointer = await self.checkpointer_factory()
+                else:
+                    checkpointer, self._checkpoint_pool = await create_postgres_checkpointer(self.settings)
+                self._runner = AgentRunner(
+                    build_graph(models, self.settings, checkpointer),
+                    settings=self.settings,
+                    backend=self.backend,
+                    retriever_factory=lambda: self.retriever,
+                )
+            return self._runner
+
     async def close(self) -> None:
         await self.backend.aclose()
+        if self._checkpoint_pool is not None:
+            await self._checkpoint_pool.close()
         await self.pool.close()

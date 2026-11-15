@@ -52,6 +52,18 @@ class Settings(BaseSettings):
     embedding_batch_size: int = Field(default=64, ge=1, le=2048)
     max_concurrent_ingestions: int = Field(default=2, ge=1, le=16)
 
+    # --- Agent
+    company_name: str = "Brightcart"
+    # How much recent conversation the models see (older turns stay stored but are not sent).
+    agent_history_max_tokens: int = Field(default=3000, ge=500, le=50_000)
+    # Below this classifier confidence the agent asks a clarifying question instead of acting.
+    agent_min_confidence: float = Field(default=0.5, ge=0, le=1)
+    # Tool-calling rounds allowed for general questions before the agent must answer.
+    agent_max_planner_steps: int = Field(default=3, ge=1, le=10)
+    # Attempts per model call (transient OpenAI errors only), then a fallback reply is used.
+    agent_llm_max_attempts: int = Field(default=3, ge=1, le=6)
+    agent_recursion_limit: int = Field(default=30, ge=10, le=100)
+
     @field_validator("openai_api_key", mode="before")
     @classmethod
     def _blank_key_is_missing(cls, value: object) -> object:
