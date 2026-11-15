@@ -45,6 +45,17 @@ npm run db:seed             # demo shop: 21 users, 30 products, 100 orders (repl
 npm run dev                 # http://localhost:4000
 ```
 
+In a second terminal, start the AI service and load the sample policy documents:
+
+```bash
+cd ai-service
+uv sync                     # installs Python 3.13 dependencies into .venv
+uv run python -m app        # http://localhost:8000  (needs OPENAI_API_KEY in .env to embed documents)
+
+cd ../backend
+npm run db:seed:knowledge   # uploads seed/knowledge/* and waits until each is "ready"
+```
+
 Demo logins created by the seed:
 
 | Role | Email | Password |
@@ -84,7 +95,9 @@ To add a resource: a schema table in `db/schema.ts`, a validator, a service, a r
 | `npm run build` / `npm start` | Compile to `dist/` and run it |
 | `npm run db:generate` | Create a migration after editing `db/schema.ts` |
 | `npm run db:migrate` | Apply migrations |
+| `npm run db:migrate:test` | Prepare the test database (the AI service's tests use it too) |
 | `npm run db:seed` | Reset and reload demo data |
+| `npm run db:seed:knowledge` | Load the sample policy documents (add `-- --force` to replace them) |
 
 ### API
 
@@ -98,7 +111,7 @@ All responses are JSON: `{ "data": ... }`, lists add `"pagination"`, errors are 
 | Refunds | `GET /api/refunds`, `GET /api/refunds/:id`, `POST /api/refunds` |
 | Tickets | `POST /api/tickets`, `GET /api/tickets`, `GET /api/tickets/:id`, `PATCH /api/tickets/:id` (admin) |
 | Conversations | `GET /api/conversations`, `GET /api/conversations/:id/messages` |
-| Knowledge (admin) | `POST /api/knowledge/upload`, `GET /api/knowledge/documents`, `DELETE /api/knowledge/documents/:id` |
+| Knowledge (admin) | `POST /api/knowledge/upload`, `GET /api/knowledge/documents`, `POST /api/knowledge/documents/:id/reprocess`, `DELETE /api/knowledge/documents/:id` |
 | Admin | `GET /api/admin/conversations[/:id]`, `GET /api/admin/customers[/:id]`, `GET /api/admin/metrics`, `PATCH /api/admin/refunds/:id` |
 | Internal (AI service only) | `/internal/v1/...` mirrors the order, refund, ticket and product routes, plus conversation escalation and the ingestion status callback |
 
@@ -110,13 +123,57 @@ Rules worth knowing:
 - **Internal routes** need the `X-Service-Token` secret, and routes that act for a customer also need a short-lived delegated token signed by the backend. The agent never gets admin rights.
 - **Cancellation**: order is pending or processing, not yet with the carrier, and within `CANCELLATION_WINDOW_HOURS` (default 48). **Refunds**: delivered within `REFUND_WINDOW_DAYS` (default 30) and no refund already open.
 
+## AI service (`ai-service/`)
+
+```
+ai-service/
+├── app/
+│   ├── main.py          builds the FastAPI app
+│   ├── config.py        settings from the environment
+│   ├── llm.py           the only place OpenAI chat and embedding models are created
+│   ├── api/             HTTP routes, request/response schemas, error envelope
+│   ├── rag/             ingestion (load + split), embeddings, vector store, retriever, grounded QA
+│   ├── tools/           the agent's tools, one file per area
+│   ├── services/        backend client, ingestion pipeline, database pool, shared-object container
+│   └── utils/           logging, request ids, errors
+├── scripts/             build_seed_docs.py (regenerates seed/knowledge)
+├── tests/
+├── pyproject.toml       dependencies (managed with uv; requirements.txt is exported from it)
+└── requirements.txt
+```
+
+| Command | What it does |
+|---|---|
+| `uv run python -m app` | Start with reload |
+| `uv run pytest` | Run the tests (needs `docker compose up -d` and `npm run db:migrate:test` in `backend/`) |
+| `uv run pytest -m live` | Also run the checks that call the real OpenAI API |
+| `uv run ruff check . && uv run ruff format .` | Lint and format |
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /agent/health` | Liveness, database reachability, whether the OpenAI key is set |
+| `POST /agent/ingest` | Start processing an uploaded document (called by the backend) |
+| `POST /agent/knowledge/search` | Raw retrieval for a query, with scores |
+| `POST /agent/knowledge/ask` | Answer a question from the knowledge base only, with citations |
+
+Everything except health requires the `X-Service-Token` header. The service is meant to be reachable by the backend only.
+
+How a document becomes searchable:
+
+1. An admin uploads a file to `POST /api/knowledge/upload` (backend). It is stored in `UPLOAD_DIR` and recorded as `pending`.
+2. The backend calls `POST /agent/ingest` with the document id.
+3. The AI service reads the file, splits it into chunks, embeds them with OpenAI and writes them to `knowledge_chunks`, reporting `processing`, then `ready` or `failed` back to the backend.
+4. If it fails (for example the AI service was down), fix the cause and call `POST /api/knowledge/documents/:id/reprocess`.
+
+The agent's tools (`app/tools/`): `search_knowledge_base`, `list_my_orders`, `get_order_details`, `track_shipment`, `check_cancellation`, `check_refund_status`, `search_products`, `create_support_ticket`, `escalate_to_human` and `cancel_order`. The customer's identity is never a tool argument: it comes from the delegated token the backend issues per chat turn.
+
 ## Status
 
 | Milestone | Scope | State |
 |---|---|---|
 | M0 | Repo and infrastructure | Done |
 | M1 | Node backend: schema, APIs, seed data | Done |
-| M2 | Python AI service: RAG and tools | Not started |
+| M2 | Python AI service: RAG and tools | Done |
 | M3 | LangGraph agent, approval flow, streaming chat | Not started |
 | M4 | Frontend | Not started |
 | M5 | Production readiness, evals, deployment | Not started |

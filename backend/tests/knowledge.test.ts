@@ -1,14 +1,23 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { env } from '../src/config/env.js';
 import type { User } from '../src/db/schema.js';
+import * as aiService from '../src/services/ai.service.js';
 import { api, as, createUser, resetDb } from './helpers.js';
+
+// The Python AI service is not part of these tests: its client is replaced with a stub.
+vi.mock('../src/services/ai.service.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof aiService>()),
+  requestIngestion: vi.fn(async () => undefined),
+}));
+const requestIngestion = vi.mocked(aiService.requestIngestion);
 
 let admin: User;
 let customer: User;
 
 beforeEach(async () => {
+  requestIngestion.mockReset().mockResolvedValue(undefined);
   await resetDb();
   fs.rmSync(env.UPLOAD_DIR, { recursive: true, force: true });
   [admin, customer] = await Promise.all([createUser({ role: 'admin' }), createUser()]);
@@ -33,9 +42,34 @@ describe('knowledge base documents', () => {
     });
     expect(response.body.data.storagePath).toMatch(/^[0-9a-f-]{36}\.txt$/);
     expect(storedFiles()).toEqual([response.body.data.storagePath]);
+    expect(requestIngestion).toHaveBeenCalledExactlyOnceWith(response.body.data.id);
 
     const list = await api().get('/api/knowledge/documents').set(as(admin));
     expect(list.body.data).toHaveLength(1);
+  });
+
+  it('keeps the upload but marks it failed when the AI service is down, and can reprocess it later', async () => {
+    requestIngestion.mockRejectedValueOnce(new aiService.AiServiceError('AI service is unreachable'));
+
+    const uploaded = await upload(admin, 'Refunds are accepted within 30 days.', 'refund-policy.txt');
+    expect(uploaded.status).toBe(201);
+    expect(uploaded.body.data.processingStatus).toBe('failed');
+    expect(uploaded.body.data.error).toMatch(/AI service could not be reached/);
+    expect(storedFiles()).toHaveLength(1); // the file is kept for the retry
+
+    const retried = await api().post(`/api/knowledge/documents/${uploaded.body.data.id}/reprocess`).set(as(admin));
+    expect(retried.status).toBe(200);
+    expect(retried.body.data).toMatchObject({ processingStatus: 'pending', error: null });
+    expect(requestIngestion).toHaveBeenCalledTimes(2);
+
+    expect((await api().post(`/api/knowledge/documents/${uploaded.body.data.id}/reprocess`).set(as(customer))).status).toBe(403);
+    expect((await api().post('/api/knowledge/documents/00000000-0000-4000-8000-000000000000/reprocess').set(as(admin))).status).toBe(404);
+  });
+
+  it('does not start ingestion for rejected uploads', async () => {
+    await upload(admin, 'this is not a pdf', 'fake.pdf');
+    await upload(customer, 'text', 'a.txt');
+    expect(requestIngestion).not.toHaveBeenCalled();
   });
 
   it('accepts real PDF and DOCX content', async () => {

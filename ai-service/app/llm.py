@@ -1,0 +1,56 @@
+"""The single place where OpenAI models are created.
+
+Model names, credentials, timeouts and retries all come from settings, so a model
+can be swapped (within OpenAI) by changing an environment variable and nothing else.
+No other module should construct ChatOpenAI or OpenAIEmbeddings directly.
+"""
+
+from typing import Literal
+
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+
+from app.config import Settings, get_settings
+from app.utils.errors import ConfigurationError
+
+ModelPurpose = Literal["chat", "classifier"]
+
+
+def _api_key(settings: Settings):
+    if settings.openai_api_key is None:
+        raise ConfigurationError("OPENAI_API_KEY is not set on the AI service.")
+    return settings.openai_api_key
+
+
+def get_chat_model(
+    purpose: ModelPurpose = "chat",
+    *,
+    settings: Settings | None = None,
+    temperature: float | None = None,
+    streaming: bool = False,
+) -> ChatOpenAI:
+    """`chat` writes customer-facing replies; `classifier` does routing and extraction."""
+    settings = settings or get_settings()
+    model = settings.openai_classifier_model if purpose == "classifier" else settings.openai_chat_model
+    if temperature is None:
+        temperature = 0.0 if purpose == "classifier" else 0.2
+
+    return ChatOpenAI(
+        model=model,
+        api_key=_api_key(settings),
+        temperature=temperature,
+        timeout=settings.openai_timeout_seconds,
+        max_retries=settings.openai_max_retries,
+        streaming=streaming,
+    )
+
+
+def get_embeddings(settings: Settings | None = None) -> OpenAIEmbeddings:
+    settings = settings or get_settings()
+    return OpenAIEmbeddings(
+        model=settings.openai_embedding_model,
+        api_key=_api_key(settings),
+        dimensions=settings.embedding_dim,
+        chunk_size=settings.embedding_batch_size,
+        timeout=settings.openai_timeout_seconds,
+        max_retries=settings.openai_max_retries,
+    )

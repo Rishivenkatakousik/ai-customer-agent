@@ -1,0 +1,25 @@
+BRIGHTCART ORDER CANCELLATION POLICY
+
+When an order can be cancelled
+
+You can cancel an order within 48 hours of placing it, as long as it has not shipped yet. In practice this means the order status is still Pending or Processing and the carrier has not picked the package up.
+
+Once an order has shipped it can no longer be cancelled. You can either refuse the delivery, or wait for the order to arrive and then request a refund under the Refund Policy.
+
+Orders older than 48 hours cannot be cancelled even if they have not shipped, because they are already being prepared by the warehouse. Contact support if you need help with such an order.
+
+How to cancel
+
+Ask the Brightcart support assistant in chat to cancel the order. The assistant checks whether the order is eligible, tells you the refund amount, and asks you to confirm before anything is cancelled. You can also cancel from the Orders page by selecting the order and choosing Cancel order.
+
+A cancellation always applies to the whole order. It is not possible to cancel individual items. To remove one item, cancel the order and place a new one.
+
+What happens after cancellation
+
+A cancelled order is refunded in full automatically. The refund is approved immediately and is sent to your original payment method within 5 to 7 business days. You do not need to submit a refund request.
+
+A cancelled order cannot be reinstated. If you change your mind, place a new order.
+
+When Brightcart cancels an order
+
+Brightcart may cancel an order if the payment could not be completed, if an item is out of stock, or if the order is flagged for suspected fraud. You are notified by email and refunded in full.

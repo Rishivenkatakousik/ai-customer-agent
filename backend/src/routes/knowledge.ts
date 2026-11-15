@@ -23,6 +23,11 @@ knowledgeRouter.get('/documents', async (_req, res) => {
   res.json({ data: await knowledgeService.listDocuments() });
 });
 
+knowledgeRouter.post('/documents/:id/reprocess', async (req, res) => {
+  const { id } = parse(uuidParams, req.params);
+  res.json({ data: await knowledgeService.reprocessDocument(getActor(req), id) });
+});
+
 knowledgeRouter.delete('/documents/:id', async (req, res) => {
   const { id } = parse(uuidParams, req.params);
   await knowledgeService.deleteDocument(getActor(req), id);

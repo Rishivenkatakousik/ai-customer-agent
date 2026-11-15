@@ -9,6 +9,7 @@ import type { Actor } from '../types/actor.js';
 import { BadRequestError, NotFoundError } from '../utils/errors.js';
 import { logger } from '../utils/logger.js';
 import type { DocumentStatusInput } from '../validators/knowledge.js';
+import * as aiService from './ai.service.js';
 import { recordAudit } from './audit.service.js';
 
 export type UploadedFile = { originalname: string; filename: string; path: string; size: number };
@@ -41,9 +42,26 @@ async function contentMatches(extension: DocumentExtension, filePath: string): P
 }
 
 /**
- * Registers an uploaded file as a knowledge document in `pending` state.
- * The AI service picks it up for chunking and embedding and reports progress
- * through `updateProcessingStatus`.
+ * Hands a document to the AI service for chunking and embedding. If the AI service
+ * cannot be reached the document is marked `failed` with an explanation, and an
+ * admin can retry with `reprocessDocument` once it is running.
+ */
+async function startIngestion(document: KnowledgeDocument): Promise<KnowledgeDocument> {
+  try {
+    await aiService.requestIngestion(document.id);
+    return document;
+  } catch (err) {
+    logger.warn({ err, documentId: document.id }, 'could not start document ingestion');
+    return updateProcessingStatus(document.id, {
+      status: 'failed',
+      error: 'The AI service could not be reached, so the document was not processed. Start it and choose Reprocess.',
+    });
+  }
+}
+
+/**
+ * Registers an uploaded file as a `pending` knowledge document and starts its
+ * ingestion. The AI service reports progress through `updateProcessingStatus`.
  */
 export async function createDocument(actor: Actor, file: UploadedFile): Promise<KnowledgeDocument> {
   const extension = path.extname(file.originalname).toLowerCase();
@@ -52,9 +70,10 @@ export async function createDocument(actor: Actor, file: UploadedFile): Promise<
     throw new BadRequestError('INVALID_FILE_CONTENT', 'The file is empty or its content does not match its type (PDF, DOCX or TXT).');
   }
 
+  let document: KnowledgeDocument;
   try {
-    return await db.transaction(async (tx) => {
-      const [document] = await tx
+    document = await db.transaction(async (tx) => {
+      const [created] = await tx
         .insert(knowledgeDocuments)
         .values({
           filename: path.basename(file.originalname).slice(0, 255),
@@ -65,20 +84,41 @@ export async function createDocument(actor: Actor, file: UploadedFile): Promise<
           uploadedBy: actor.userId,
         })
         .returning();
-      if (!document) throw new Error('document insert returned no row');
+      if (!created) throw new Error('document insert returned no row');
 
       await recordAudit(tx, actor, {
         action: 'knowledge.upload',
         entity: 'knowledge_document',
-        entityId: document.id,
-        payload: { filename: document.filename, sizeBytes: document.sizeBytes },
+        entityId: created.id,
+        payload: { filename: created.filename, sizeBytes: created.sizeBytes },
       });
-      return document;
+      return created;
     });
   } catch (err) {
     await removeFile(file.path);
     throw err;
   }
+
+  // After the commit: the AI service reads the document back through the internal API.
+  return startIngestion(document);
+}
+
+/** Runs ingestion again, e.g. after a failure. Existing chunks are replaced, not duplicated. */
+export async function reprocessDocument(actor: Actor, documentId: string): Promise<KnowledgeDocument> {
+  const [document] = await db
+    .update(knowledgeDocuments)
+    .set({ processingStatus: 'pending', error: null })
+    .where(eq(knowledgeDocuments.id, documentId))
+    .returning();
+  if (!document) throw new NotFoundError('Document');
+
+  await recordAudit(db, actor, {
+    action: 'knowledge.reprocess',
+    entity: 'knowledge_document',
+    entityId: document.id,
+    payload: { filename: document.filename },
+  });
+  return startIngestion(document);
 }
 
 export async function listDocuments(): Promise<KnowledgeDocument[]> {
