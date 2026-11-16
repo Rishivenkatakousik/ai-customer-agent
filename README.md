@@ -223,25 +223,43 @@ The agent's tools (`app/tools/`): `search_knowledge_base`, `list_my_orders`, `ge
 
 ## Frontend (`frontend/`)
 
-Next.js 16 (App Router) with TypeScript, Tailwind CSS 4, shadcn/ui (base-nova style), TanStack Query, Recharts, Zod and lucide-react icons. Setup only so far: the pages are built in the rest of Milestone 4.
+Next.js 16 (App Router, Cache Components) with TypeScript, Tailwind CSS 4, shadcn/ui on Base UI, TanStack Query and Recharts.
 
 ```bash
 cd frontend
 npm install
 cp .env.example .env.local   # BACKEND_URL, defaults to http://localhost:4000
-npm run dev                  # http://localhost:3000 (the backend must be running)
+npm run dev                  # http://localhost:3000 (backend and AI service must be running)
 ```
 
-The browser only ever talks to the frontend's own origin. `next.config.ts` forwards `/api/*` to the backend, so the httpOnly session cookie works without CORS.
+Sign in with the demo accounts from `npm run db:seed` (see above). Customers land on `/dashboard`, admins on `/admin`.
+
+| Area | Pages |
+|---|---|
+| Customer | `/dashboard`, `/chat` and `/chat/[id]` (streaming chat, citations, approve/decline card, escalation notice), `/orders`, `/orders/[id]` (tracking timeline, cancel, request refund), `/tickets` |
+| Admin | `/admin` (overview), `/admin/conversations[/id]` (transcripts with intent, tools, latency, tokens), `/admin/tickets`, `/admin/customers[/id]` (incl. refund review), `/admin/knowledge` (upload, processing status, reprocess, delete), `/admin/metrics` |
+
+How it fits together:
+
+- **One origin.** The browser only calls the frontend's own `/api/*`, which `next.config.ts` forwards to the backend, so the httpOnly session cookie just works. Chat responses stream through the same proxy.
+- **`proxy.ts`** redirects signed-out visitors to `/login` and keeps each role in its own area. It only reads the cookie to decide where to send people; the backend authorises every request.
+- **Pages are thin server files** (title + one client component). Data is fetched in the browser with TanStack Query through `services/*`, so no page reads cookies on the server. Pages whose URL has an `[id]` stream in behind `<Suspense>`, as Cache Components requires.
+- **Chat** (`hooks/use-chat.ts`) reads the server-sent events, shows the agent's status line while it works, appends tokens as they arrive, and moves the finished turn into the query cache. A pending approval survives a page reload.
 
 ```
 frontend/
-├── app/                  routes (App Router); layout.tsx wires up the providers
+├── app/                 routes: (auth)/, (customer)/, admin/; each page.tsx renders one component
 ├── components/
-│   ├── ui/               shadcn/ui components (add more with `npx shadcn@latest add <name>`)
-│   └── providers/        TanStack Query, tooltips, toasts
-├── hooks/  lib/  services/  types/
-└── next.config.ts        /api/* -> backend
+│   ├── chat/  orders/  tickets/  dashboard/  admin/  auth/   feature components
+│   ├── layout/          app shell (sidebar, mobile menu, user menu), navigation
+│   ├── shared/          status badges, empty/error states, pagination, stat cards
+│   ├── providers/       TanStack Query (incl. session-expiry redirect), tooltips, toasts
+│   └── ui/              shadcn/ui components
+├── hooks/               use-chat, use-current-user, use-debounced-value
+├── lib/                 api-client, query-keys, format
+├── services/            one module per backend resource
+├── types/api.ts         response shapes
+└── proxy.ts             route guard
 ```
 
 | Command | What it does |
@@ -259,5 +277,5 @@ frontend/
 | M1 | Node backend: schema, APIs, seed data | Done |
 | M2 | Python AI service: RAG and tools | Done |
 | M3 | LangGraph agent, approval flow, streaming chat | Done |
-| M4 | Frontend | Setup done; pages not started |
+| M4 | Frontend | Done |
 | M5 | Production readiness, evals, deployment | Not started |
