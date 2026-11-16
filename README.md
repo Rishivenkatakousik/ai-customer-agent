@@ -221,6 +221,36 @@ How a document becomes searchable:
 
 The agent's tools (`app/tools/`): `search_knowledge_base`, `list_my_orders`, `get_order_details`, `track_shipment`, `check_cancellation`, `check_refund_status`, `search_products`, `create_support_ticket`, `escalate_to_human` and `cancel_order`. The customer's identity is never a tool argument: it comes from the delegated token the backend issues per chat turn.
 
+## Frontend (`frontend/`)
+
+Next.js 16 (App Router) with TypeScript, Tailwind CSS 4, shadcn/ui (base-nova style), TanStack Query, Recharts, Zod and lucide-react icons. Setup only so far: the pages are built in the rest of Milestone 4.
+
+```bash
+cd frontend
+npm install
+cp .env.example .env.local   # BACKEND_URL, defaults to http://localhost:4000
+npm run dev                  # http://localhost:3000 (the backend must be running)
+```
+
+The browser only ever talks to the frontend's own origin. `next.config.ts` forwards `/api/*` to the backend, so the httpOnly session cookie works without CORS.
+
+```
+frontend/
+├── app/                  routes (App Router); layout.tsx wires up the providers
+├── components/
+│   ├── ui/               shadcn/ui components (add more with `npx shadcn@latest add <name>`)
+│   └── providers/        TanStack Query, tooltips, toasts
+├── hooks/  lib/  services/  types/
+└── next.config.ts        /api/* -> backend
+```
+
+| Command | What it does |
+|---|---|
+| `npm run dev` | Start with hot reload |
+| `npm run build` / `npm start` | Production build and serve |
+| `npm run lint` | ESLint |
+| `npm run typecheck` | Generate route types and type-check |
+
 ## Status
 
 | Milestone | Scope | State |
@@ -229,5 +259,5 @@ The agent's tools (`app/tools/`): `search_knowledge_base`, `list_my_orders`, `ge
 | M1 | Node backend: schema, APIs, seed data | Done |
 | M2 | Python AI service: RAG and tools | Done |
 | M3 | LangGraph agent, approval flow, streaming chat | Done |
-| M4 | Frontend | Not started |
+| M4 | Frontend | Setup done; pages not started |
 | M5 | Production readiness, evals, deployment | Not started |
