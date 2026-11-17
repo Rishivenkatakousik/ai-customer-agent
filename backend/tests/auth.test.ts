@@ -1,4 +1,6 @@
+import jwt from 'jsonwebtoken';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { env } from '../src/config/env.js';
 import { api, as, createUser, resetDb, TEST_PASSWORD } from './helpers.js';
 
 beforeEach(resetDb);
@@ -85,6 +87,26 @@ describe('sessions', () => {
     const response = await api().get('/api/auth/me').set('Authorization', `${Authorization}x`);
     expect(response.status).toBe(401);
     expect(response.body.error.code).toBe('INVALID_TOKEN');
+  });
+
+  it('keeps sessions signed with the previous secret valid during a rotation', async () => {
+    const user = await createUser();
+    const sign = (secret: string) =>
+      jwt.sign({ role: user.role }, secret, { algorithm: 'HS256', subject: String(user.id), issuer: 'support-backend', audience: 'support-app', expiresIn: 60 });
+    const previous = 'previous-secret-'.padEnd(40, 'x');
+    const me = (token: string) => api().get('/api/auth/me').set('Authorization', `Bearer ${token}`);
+
+    expect((await me(sign(previous))).status).toBe(401); // not accepted unless configured
+
+    const original = env.JWT_SECRET_PREVIOUS;
+    env.JWT_SECRET_PREVIOUS = previous;
+    try {
+      expect((await me(sign(previous))).status).toBe(200);
+      expect((await me(sign(env.JWT_SECRET))).status).toBe(200);
+      expect((await me(sign('some-other-secret-'.padEnd(40, 'y')))).status).toBe(401);
+    } finally {
+      env.JWT_SECRET_PREVIOUS = original;
+    }
   });
 
   it('clears the cookie on logout', async () => {

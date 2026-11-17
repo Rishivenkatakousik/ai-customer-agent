@@ -44,7 +44,7 @@ const byUserOrIp = (req: Request) => (req.actor ? `user:${req.actor.userId}` : i
 export const apiLimiter = createLimiter({
   name: 'api',
   windowMs: 60_000,
-  limit: 300,
+  limit: env.RATE_LIMIT_API_PER_MINUTE,
   message: 'Too many requests. Please slow down.',
 });
 
@@ -52,7 +52,7 @@ export const apiLimiter = createLimiter({
 export const authLimiter = createLimiter({
   name: 'auth',
   windowMs: 15 * 60_000,
-  limit: 20,
+  limit: env.RATE_LIMIT_AUTH_PER_15_MIN,
   message: 'Too many attempts. Please try again in a few minutes.',
 });
 
@@ -60,7 +60,7 @@ export const authLimiter = createLimiter({
 export const chatLimiter = createLimiter({
   name: 'chat',
   windowMs: 60_000,
-  limit: 20,
+  limit: env.RATE_LIMIT_CHAT_PER_MINUTE,
   message: 'You are sending messages too quickly. Please wait a moment.',
   keyGenerator: byUserOrIp,
 });
@@ -69,7 +69,7 @@ export const chatLimiter = createLimiter({
 export const uploadLimiter = createLimiter({
   name: 'upload',
   windowMs: 60 * 60_000,
-  limit: 30,
+  limit: env.RATE_LIMIT_UPLOAD_PER_HOUR,
   message: 'Upload limit reached. Please try again later.',
   keyGenerator: byUserOrIp,
 });

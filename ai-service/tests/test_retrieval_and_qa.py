@@ -6,6 +6,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.rag.qa import NO_ANSWER, answer_question
 from app.rag.retriever import KnowledgeRetriever
+from app.rag.vector_store import ChunkRecord
 from app.services.ingestion_service import IngestionService
 from tests.conftest import SEED_DOCS
 from tests.fakes import HashingEmbeddings, ScriptedChatModel
@@ -131,3 +132,33 @@ async def test_retrieval_failure_propagates_rather_than_pretending_there_is_no_a
     )
     with pytest.raises(httpx.ConnectError):
         await answer_question("refund?", retriever=retriever, llm=ScriptedChatModel(responses=["x"]))
+
+
+async def test_hits_far_below_the_best_one_are_dropped(settings, store, make_document):
+    document = make_document()
+    embedder = HashingEmbeddings()
+    texts = ["refund policy refund window", "refund policy shipping", "refund cards gift wrap holiday"]
+    await store.replace_document_chunks(
+        document["id"],
+        [
+            ChunkRecord(content=t, embedding=embedder.embed_query(t), metadata={"filename": "p.txt"})
+            for t in texts
+        ],
+    )
+
+    def retriever(window):
+        return KnowledgeRetriever(
+            store=store,
+            embeddings=embedder,
+            embedding_dim=settings.embedding_dim,
+            k=3,
+            min_score=0.0,
+            relative_window=window,
+        )
+
+    everything = await retriever(1.0).ainvoke("refund policy refund window")
+    close = await retriever(0.2).ainvoke("refund policy refund window")
+
+    assert len(everything) == 3
+    assert [d.page_content for d in close] == ["refund policy refund window"]
+    assert all(d.metadata["score"] >= close[0].metadata["score"] - 0.2 for d in close)

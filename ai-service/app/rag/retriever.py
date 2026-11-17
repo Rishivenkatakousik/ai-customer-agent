@@ -24,6 +24,10 @@ class KnowledgeRetriever(BaseRetriever):
     embedding_dim: int
     k: int = 4
     min_score: float = 0.3
+    #: Drop hits more than this far below the best hit (1.0 = keep everything above min_score).
+    relative_window: float = 1.0
+    #: Also use keyword search, merged with the vector results (see KnowledgeVectorStore.hybrid_search).
+    hybrid: bool = False
 
     async def _aget_relevant_documents(
         self,
@@ -34,7 +38,15 @@ class KnowledgeRetriever(BaseRetriever):
     ) -> list[Document]:
         k = int(kwargs.get("k") or self.k)
         query_embedding = await embed_query(self.embeddings, query, expected_dim=self.embedding_dim)
-        hits = await self.store.similarity_search(query_embedding, k=k, min_score=self.min_score)
+        if self.hybrid:
+            hits = await self.store.hybrid_search(query_embedding, query, k=k, min_score=self.min_score)
+        else:
+            hits = await self.store.similarity_search(query_embedding, k=k, min_score=self.min_score)
+        if hits:
+            # Relative to the best cosine score among the results (hybrid results are ordered by
+            # fused rank, so the best cosine is not necessarily first).
+            floor = max(hit.score for hit in hits) - self.relative_window
+            hits = [hit for hit in hits if hit.score >= floor]
         return [
             Document(
                 page_content=hit.content,

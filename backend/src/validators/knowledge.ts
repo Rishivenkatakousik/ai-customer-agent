@@ -8,3 +8,8 @@ export const documentStatusBody = z.object({
 });
 
 export type DocumentStatusInput = z.infer<typeof documentStatusBody>;
+
+export const knowledgeSearchBody = z.object({
+  query: z.string().trim().min(1, 'is required').max(1000),
+  k: z.number().int().min(1).max(20).optional(),
+});

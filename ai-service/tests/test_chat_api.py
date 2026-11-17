@@ -101,6 +101,7 @@ async def test_chat_streams_server_sent_events(settings, pool, backend, store):
         "intent",
         "confidence",
         "tools_used",
+        "tool_failures",
         "sources",
         "escalated",
         "ticket_id",

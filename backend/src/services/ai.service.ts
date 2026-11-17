@@ -50,6 +50,21 @@ export async function requestIngestion(documentId: string): Promise<void> {
   await post('/agent/ingest', { document_id: documentId }, 5_000);
 }
 
+export type KnowledgeSearchHit = {
+  document_id: string;
+  filename: string;
+  page: number | null;
+  chunk_index: number | null;
+  score: number;
+  content: string;
+};
+
+/** What the knowledge base returns for a query, with relevance scores. For admins checking coverage. */
+export async function searchKnowledge(query: string, k?: number): Promise<{ min_score: number; results: KnowledgeSearchHit[] }> {
+  const result = await post('/agent/knowledge/search', { query, ...(k ? { k } : {}) }, 20_000);
+  return result as { min_score: number; results: KnowledgeSearchHit[] };
+}
+
 // ---- Agent turns (server-sent events) ---------------------------------------------------
 
 export type AgentEvent = { event: string; data: Record<string, unknown> };

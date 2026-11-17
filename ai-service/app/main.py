@@ -8,6 +8,7 @@ from app.config import Settings, get_settings
 from app.services.container import Services
 from app.utils.logging import configure_logging, get_logger
 from app.utils.request_context import new_request_id, set_request_id
+from app.utils.tracing import configure_tracing
 
 log = get_logger(__name__)
 
@@ -16,6 +17,7 @@ def create_app(*, settings: Settings | None = None, services: Services | None = 
     """Builds the app. Tests pass their own `services` (fakes, test database)."""
     settings = settings or (services.settings if services else get_settings())
     configure_logging(settings.log_level, json_logs=settings.is_production)
+    configure_tracing(settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):

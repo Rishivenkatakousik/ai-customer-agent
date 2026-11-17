@@ -75,6 +75,8 @@ class Services:
             embedding_dim=self.settings.embedding_dim,
             k=self.settings.rag_top_k,
             min_score=self.settings.rag_min_score,
+            relative_window=self.settings.rag_relative_window,
+            hybrid=self.settings.rag_hybrid,
         )
 
     @cached_property

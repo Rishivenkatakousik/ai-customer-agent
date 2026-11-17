@@ -1,0 +1,28 @@
+# Overlay for the end-to-end test stack: the production stack with a stub in place of OpenAI.
+# Used by e2e/ (see e2e/package.json); never deploy with this file.
+#
+#   docker compose -p support-e2e --env-file e2e/stack.env \
+#     -f docker-compose.prod.yml -f docker-compose.e2e.yml up -d --build --wait
+
+services:
+  openai-stub:
+    build:
+      context: ./ai-service
+      target: stub
+    networks: [internal]
+
+  backend:
+    environment:
+      # The suite sends more requests per minute than one real person would.
+      RATE_LIMIT_CHAT_PER_MINUTE: "500"
+      RATE_LIMIT_AUTH_PER_15_MIN: "500"
+
+  ai-service:
+    environment:
+      OPENAI_API_KEY: sk-stub-not-a-real-key
+      OPENAI_BASE_URL: http://openai-stub:9099/v1
+      # The stub's bag-of-words embeddings score lower than a real model's.
+      RAG_MIN_SCORE: "0.12"
+    depends_on:
+      openai-stub:
+        condition: service_healthy

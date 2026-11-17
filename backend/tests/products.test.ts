@@ -23,6 +23,20 @@ describe('products', () => {
     expect((await api().get('/api/products?limit=1000')).status).toBe(400);
   });
 
+  it('matches products by any word and ranks those matching more words first', async () => {
+    await createProduct({ name: 'Lumen 27" 4K Monitor' });
+    await createProduct({ name: 'Lumen 34" Ultrawide Monitor' });
+    await createProduct({ name: 'KeyFlow Mechanical Keyboard' });
+
+    const monitor = await api().get(`/api/products?search=${encodeURIComponent('Lumen 27 inch 4K monitor')}`);
+    expect(monitor.body.data.map((p: { name: string }) => p.name)).toEqual(['Lumen 27" 4K Monitor', 'Lumen 34" Ultrawide Monitor']);
+
+    const keyboard = await api().get('/api/products?search=KeyFlow%20keyboard%20bluetooth');
+    expect(keyboard.body.data.map((p: { name: string }) => p.name)).toEqual(['KeyFlow Mechanical Keyboard']);
+
+    expect((await api().get('/api/products?search=bicycle')).body.data).toEqual([]);
+  });
+
   it('returns one product or a 404', async () => {
     const product = await createProduct({ name: 'Blue Kettle', price: 74.5 });
     expect((await api().get(`/api/products/${product.id}`)).body.data).toMatchObject({ name: 'Blue Kettle', price: 74.5 });

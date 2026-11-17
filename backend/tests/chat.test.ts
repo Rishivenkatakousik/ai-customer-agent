@@ -228,6 +228,16 @@ describe('POST /api/chat', () => {
     expect((await db.select().from(messages)).every((m) => m.role === 'user')).toBe(true);
   });
 
+  it('records which tools malfunctioned during a turn', async () => {
+    agentReplies([done({ tool_failures: ['get_order_details'] })]);
+
+    const events = parseSse((await say(alice, { message: 'Where is order 1004?' })).text);
+
+    const [, reply] = await transcript(events[0]!.data.conversationId as string);
+    expect(reply!.metadata.toolFailures).toEqual(['get_order_details']);
+    expect(events.at(-1)!.data).not.toHaveProperty('toolFailures'); // internal detail, not for the customer
+  });
+
   it('reopens a resolved conversation when the customer writes again', async () => {
     const conversation = await createConversation(alice);
     await db.update(conversations).set({ status: 'resolved' }).where(eq(conversations.id, conversation.id));

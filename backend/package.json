@@ -18,7 +18,8 @@
     "db:migrate:test": "tsx tests/setup/migrateTestDb.ts",
     "db:seed": "tsx src/db/seed.ts",
     "db:seed:knowledge": "tsx src/db/seedKnowledge.ts",
-    "db:studio": "drizzle-kit studio"
+    "db:studio": "drizzle-kit studio",
+    "user:create-admin": "tsx src/db/createAdmin.ts"
   },
   "dependencies": {
     "argon2": "^0.45.2",

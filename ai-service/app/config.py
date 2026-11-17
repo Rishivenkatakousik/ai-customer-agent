@@ -34,6 +34,8 @@ class Settings(BaseSettings):
 
     # --- OpenAI: the only LLM and embedding provider
     openai_api_key: SecretStr | None = None
+    # Leave unset to use api.openai.com. Tests point this at a local stub of the OpenAI API.
+    openai_base_url: str | None = None
     openai_chat_model: str = "gpt-4.1-mini"
     openai_classifier_model: str = "gpt-4.1-mini"
     openai_embedding_model: str = "text-embedding-3-small"
@@ -41,14 +43,28 @@ class Settings(BaseSettings):
     embedding_dim: int = Field(default=1536, gt=0)
     openai_timeout_seconds: float = Field(default=30.0, gt=0)
     openai_max_retries: int = Field(default=2, ge=0)
+    # Model that grades answers in the evals (evals/run_evals.py). Defaults to the chat model.
+    openai_judge_model: str | None = None
+
+    # --- Optional LangSmith tracing. Off by default: when on, prompts and replies
+    # (which contain customer data) are sent to LangSmith. The LLM is still OpenAI.
+    langsmith_tracing: bool = False
+    langsmith_api_key: SecretStr | None = None
+    langsmith_project: str = "customer-support-agent"
 
     # --- Knowledge base / RAG
     upload_dir: Path = Path("./uploads")
-    rag_chunk_size: int = Field(default=800, ge=100, le=8000)
-    rag_chunk_overlap: int = Field(default=120, ge=0)
+    rag_chunk_size: int = Field(default=500, ge=100, le=8000)
+    rag_chunk_overlap: int = Field(default=80, ge=0)
     rag_top_k: int = Field(default=4, ge=1, le=20)
     # Chunks scoring below this cosine similarity are treated as "not relevant".
     rag_min_score: float = Field(default=0.3, ge=0, le=1)
+    # Also drop chunks scoring more than this below the best one: they are rarely about
+    # the question, and passing them to the model invites off-topic detail.
+    rag_relative_window: float = Field(default=0.1, ge=0, le=1)
+    # Combine vector search with Postgres keyword search (reciprocal rank fusion).
+    # Helps when the answer uses the same words as the question but different phrasing overall.
+    rag_hybrid: bool = True
     embedding_batch_size: int = Field(default=64, ge=1, le=2048)
     max_concurrent_ingestions: int = Field(default=2, ge=1, le=16)
 
@@ -64,7 +80,9 @@ class Settings(BaseSettings):
     agent_llm_max_attempts: int = Field(default=3, ge=1, le=6)
     agent_recursion_limit: int = Field(default=30, ge=10, le=100)
 
-    @field_validator("openai_api_key", mode="before")
+    @field_validator(
+        "openai_api_key", "openai_base_url", "openai_judge_model", "langsmith_api_key", mode="before"
+    )
     @classmethod
     def _blank_key_is_missing(cls, value: object) -> object:
         return None if isinstance(value, str) and not value.strip() else value
@@ -75,6 +93,17 @@ class Settings(BaseSettings):
         # A relative UPLOAD_DIR is resolved from the repo root, exactly as the backend
         # does, so both services use the same folder wherever each one is started.
         return (value if value.is_absolute() else REPO_ROOT / value).resolve()
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _normalise_log_level(cls, value: object) -> object:
+        # LOG_LEVEL is shared with the Node backend, whose logger uses slightly different names.
+        aliases = {"WARN": "WARNING", "FATAL": "CRITICAL", "TRACE": "DEBUG", "SILENT": "CRITICAL"}
+        level = str(value).strip().upper()
+        level = aliases.get(level, level)
+        if level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise ValueError("must be one of debug, info, warning (or warn), error, critical")
+        return level
 
     @property
     def is_production(self) -> bool:

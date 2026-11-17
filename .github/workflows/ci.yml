@@ -1,0 +1,146 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# Throwaway values for the CI databases. Not secrets: these services exist only for the job.
+env:
+  POSTGRES_PASSWORD: ci-postgres-password-000000000000
+  AI_SERVICE_DB_PASSWORD: ci-ai-service-password-0000000000
+  DATABASE_URL: postgresql://support_app:ci-postgres-password-000000000000@localhost:5432/support
+  AI_DATABASE_URL: postgresql://ai_service:ci-ai-service-password-0000000000@localhost:5432/support
+  REDIS_URL: redis://localhost:6379
+  JWT_SECRET: ci-jwt-secret-000000000000000000000000000000
+  DELEGATION_JWT_SECRET: ci-delegation-secret-0000000000000000000000000
+  SERVICE_TOKEN: ci-service-token-00000000000000000000000000000
+
+jobs:
+  backend:
+    name: Backend (typecheck, tests)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: support_app
+          POSTGRES_PASSWORD: ci-postgres-password-000000000000
+          POSTGRES_DB: support
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U support_app -d support"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+
+  ai-service:
+    name: AI service (lint, tests)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: support_app
+          POSTGRES_PASSWORD: ci-postgres-password-000000000000
+          POSTGRES_DB: support
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U support_app -d support"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: ai-service/uv.lock
+      # The schema (and the restricted ai_service role) is owned by the backend's migrations.
+      # `db:migrate` also sets that role's password, which the AI service's tests log in with.
+      - name: Prepare databases
+        working-directory: backend
+        run: npm ci && npm run db:migrate && npm run db:migrate:test
+      - name: Lint
+        working-directory: ai-service
+        run: uv run ruff check . && uv run ruff format --check .
+      - name: Tests (no OpenAI calls)
+        working-directory: ai-service
+        run: uv run pytest
+
+  frontend:
+    name: Frontend (lint, typecheck, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+
+  e2e:
+    name: End to end (production images, stubbed OpenAI)
+    runs-on: ubuntu-latest
+    needs: [backend, ai-service, frontend]
+    defaults:
+      run:
+        working-directory: e2e
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Build and start the stack
+        run: npm run stack:up
+      - name: Load demo data
+        run: npm run stack:seed
+      - name: Run tests
+        run: npm test
+        env:
+          CI: "true"
+      - name: Service logs
+        if: failure()
+        run: npm run stack:logs
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: e2e/playwright-report
+          retention-days: 7
+      - name: Stop the stack
+        if: always()
+        run: npm run stack:down

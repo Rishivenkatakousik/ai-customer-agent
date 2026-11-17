@@ -85,7 +85,10 @@ class TestPolicyQuestions:
         assert turn.done["sources"] == [
             {"index": 1, "documentId": "doc-1", "filename": "refund-policy.pdf", "page": 1, "chunkIndex": 0}
         ]
-        assert agent.retriever.queries == ["refund request time limit"]
+        assert agent.retriever.queries == [
+            "refund request time limit",
+            "how long do i have to ask for my money back?",
+        ]
 
         prompt = agent.responder.last_system_prompt
         assert '<source id="1" from="refund-policy.pdf, page 1">' in prompt
@@ -166,6 +169,7 @@ class TestOrderTracking:
         turn = await agent.say("track order 1011")
 
         assert turn.done["tools_used"] == ["get_order_details"]  # no tracking request was even attempted
+        assert turn.done["tool_failures"] == []  # "not found" is an answer, not a malfunction
         prompt = agent.responder.last_system_prompt
         assert "was not found on this customer's account" in prompt
         assert set(facts_in(prompt)) == {"order_error"}
@@ -215,6 +219,7 @@ class TestOrderTracking:
         turn = await agent.say("where is order 1004?")
 
         assert turn.done["error"] is None  # the turn itself worked; the lookup did not
+        assert turn.done["tool_failures"] == ["get_order_details"]
         assert "temporarily unavailable" in agent.responder.last_system_prompt
 
 
@@ -374,6 +379,7 @@ class TestCancellation:
 
         prompt = agent.responder.last_system_prompt
         assert "the cancellation did NOT go through" in prompt
+        assert agent.turns[-1].done["tool_failures"] == []  # the backend's refusal is a valid outcome
         assert "Say clearly that the order was not cancelled." in prompt
 
     async def test_there_is_nothing_to_approve_when_nothing_is_pending(self, settings, backend, cancellable):
@@ -560,6 +566,7 @@ class TestGeneralSupport:
 
         assert backend_api.calls.call_count == 0
         assert json.loads(agent.planner.calls[1][-1].content)["error"]["code"] == "INVALID_INPUT"
+        assert agent.turns[-1].done["tool_failures"] == ["get_order_details"]
 
     async def test_the_tool_loop_is_cut_off_after_the_allowed_rounds(self, settings, backend, backend_api):
         backend_api.get("/products").mock(return_value=data([]))
@@ -904,3 +911,94 @@ class TestStreaming:
         assert events[-1].data["message"] == "We have no lamps in stock right now."
         assert events[-1].data["latency_ms"] >= 0
         assert events[-1].data["usage"] == {"prompt_tokens": 0, "completion_tokens": 0}
+
+
+class TestOrderQuestionsWithoutANumber:
+    async def test_an_order_question_flagged_as_unclear_still_looks_the_orders_up(
+        self, settings, backend, backend_api
+    ):
+        listing = backend_api.get("/orders", params={"limit": 8}).mock(
+            return_value=data([order(1001, "pending"), order(1002, "processing")])
+        )
+        agent = make_agent(
+            settings,
+            backend,
+            classify=[
+                classified(
+                    Intent.ORDER_CANCELLATION, needs_clarification=True, clarification_question="Which order?"
+                )
+            ],
+        )
+
+        turn = await agent.say("cancel my order")
+
+        assert listing.called
+        assert turn.done["tools_used"] == ["list_my_orders"]
+        assert "did not say which order they mean" in agent.responder.last_system_prompt
+
+    async def test_low_confidence_still_wins(self, settings, backend, backend_api):
+        agent = make_agent(settings, backend, classify=[classified(Intent.ORDER_TRACKING, confidence=0.2)])
+        turn = await agent.say("the thing")
+        assert turn.message == DEFAULT_CLARIFICATION
+        assert backend_api.calls.call_count == 0
+
+
+class TestApprovalIsPartOfTheConversation:
+    async def test_the_reply_writer_sees_the_question_and_the_customers_answer(
+        self, settings, backend, cancellable
+    ):
+        agent = make_agent(
+            settings,
+            backend,
+            classify=[classified(Intent.ORDER_CANCELLATION, order_id=1001)],
+            respond=["Okay, nothing changed."],
+        )
+        await agent.say("please cancel order 1001")
+        await agent.decide(approved=False)
+
+        history = [message.content for message in agent.responder.calls[-1][1:]]
+        assert history[-2].startswith("I can cancel order #1001")
+        assert history[-1] == "[Declined: keep order #1001]"
+        assert "Do not ask them to confirm again" in agent.responder.last_system_prompt
+
+
+class TestKnowledgeSearchUsesBothPhrasings:
+    async def test_searches_with_the_rewritten_query_and_the_customers_words(self, settings, backend):
+        agent = make_agent(
+            settings,
+            backend,
+            classify=[classified(Intent.FAQ, search_query="price drop refund difference")],
+            documents=[
+                passage(
+                    "If Brightcart lowers the price within 14 days we refund the difference.",
+                    filename="faq.txt",
+                    page=None,
+                )
+            ],
+        )
+
+        turn = await agent.say("It's cheaper now, can I get the difference back?")
+
+        assert agent.retriever.queries == [
+            "price drop refund difference",
+            "It's cheaper now, can I get the difference back?",
+        ]
+        assert turn.done["tools_used"] == ["search_knowledge_base"]
+        # The same passage found twice is listed once.
+        assert '<source id="2"' not in agent.responder.last_system_prompt
+
+    async def test_a_ticket_number_is_passed_to_the_reply(self, settings, backend, backend_api):
+        backend_api.post("/tickets").mock(
+            return_value=data({"id": 3021, "priority": "medium", "status": "open"}, 201)
+        )
+        agent = make_agent(
+            settings,
+            backend,
+            classify=[classified(Intent.GENERAL_SUPPORT)],
+            plan=[
+                tool_call("create_support_ticket", issue="Change the delivery address on order 1002"),
+                "DONE",
+            ],
+        )
+        await agent.say("open a ticket to change my address on order 1002")
+        assert "Support ticket #3021 was created this turn" in agent.responder.last_system_prompt

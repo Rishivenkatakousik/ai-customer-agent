@@ -10,8 +10,10 @@ import { api, as, createUser, resetDb } from './helpers.js';
 vi.mock('../src/services/ai.service.js', async (importOriginal) => ({
   ...(await importOriginal<typeof aiService>()),
   requestIngestion: vi.fn(async () => undefined),
+  searchKnowledge: vi.fn(),
 }));
 const requestIngestion = vi.mocked(aiService.requestIngestion);
+const searchKnowledge = vi.mocked(aiService.searchKnowledge);
 
 let admin: User;
 let customer: User;
@@ -112,6 +114,31 @@ describe('knowledge base documents', () => {
     expect(storedFiles()).toEqual([]);
     expect((await api().get('/api/knowledge/documents').set(as(admin))).body.data).toEqual([]);
     expect((await api().delete(`/api/knowledge/documents/${document.id}`).set(as(admin))).status).toBe(404);
+  });
+
+  it('lets an admin try a question against the knowledge base', async () => {
+    searchKnowledge.mockResolvedValueOnce({
+      min_score: 0.3,
+      results: [{ document_id: 'd1', filename: 'refund-policy.pdf', page: 1, chunk_index: 0, score: 0.71, content: 'Refunds within 30 days.' }],
+    });
+
+    const response = await api().post('/api/knowledge/search').set(as(admin)).send({ query: ' refund window ', k: 3 });
+
+    expect(response.status).toBe(200);
+    expect(searchKnowledge).toHaveBeenCalledWith('refund window', 3);
+    expect(response.body.data).toEqual({
+      query: 'refund window',
+      minScore: 0.3,
+      results: [{ documentId: 'd1', filename: 'refund-policy.pdf', page: 1, chunkIndex: 0, score: 0.71, content: 'Refunds within 30 days.' }],
+    });
+
+    expect((await api().post('/api/knowledge/search').set(as(customer)).send({ query: 'x' })).status).toBe(403);
+    expect((await api().post('/api/knowledge/search').set(as(admin)).send({ query: '' })).status).toBe(400);
+
+    searchKnowledge.mockRejectedValueOnce(new aiService.AiServiceError('AI service is unreachable'));
+    const down = await api().post('/api/knowledge/search').set(as(admin)).send({ query: 'refund' });
+    expect(down.status).toBe(503);
+    expect(down.body.error.code).toBe('AI_SERVICE_UNAVAILABLE');
   });
 
   it('is closed to customers and anonymous callers', async () => {

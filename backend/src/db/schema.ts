@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm';
 import {
   boolean,
+  customType,
   check,
   index,
   integer,
@@ -207,6 +208,8 @@ export type MessageMetadata = {
   intent?: string | null;
   confidence?: number | null;
   toolsUsed?: string[];
+  /** Tools that malfunctioned (backend down, bad arguments), as opposed to reporting bad news. */
+  toolFailures?: string[];
   /** Knowledge-base passages the reply cites; `index` is the number used in the text, e.g. [1]. */
   sources?: { index?: number; documentId: string; filename: string; page?: number | null; chunkIndex?: number | null }[];
   usage?: { promptTokens: number; completionTokens: number };
@@ -283,6 +286,9 @@ export const knowledgeDocuments = pgTable('knowledge_documents', {
   updatedAt: updatedAt(),
 });
 
+/** Postgres full-text search document (used for the keyword half of hybrid search). */
+const tsvector = customType<{ data: string }>({ dataType: () => 'tsvector' });
+
 /**
  * Written and searched by the AI service (its restricted DB role has access to
  * this table only). The schema is still owned here so migrations stay in one place.
@@ -297,11 +303,16 @@ export const knowledgeChunks = pgTable(
     content: text('content').notNull(),
     embedding: vector('embedding', { dimensions: EMBEDDING_DIM }).notNull(),
     metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
+    /** Kept up to date by Postgres from `content`; nobody writes it. */
+    contentSearch: tsvector('content_search')
+      .notNull()
+      .generatedAlwaysAs(sql`to_tsvector('english', content)`),
     createdAt: createdAt(),
   },
   (t) => [
     index('knowledge_chunks_document_idx').on(t.documentId),
     index('knowledge_chunks_embedding_hnsw_idx').using('hnsw', t.embedding.op('vector_cosine_ops')),
+    index('knowledge_chunks_content_search_idx').using('gin', t.contentSearch),
   ],
 );
 

@@ -1,0 +1,20 @@
+{
+  "name": "@support/e2e",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "End-to-end tests: the production containers with a stub in place of OpenAI.",
+  "scripts": {
+    "stack:up": "docker compose -p support-e2e --env-file stack.env -f ../docker-compose.prod.yml -f ../docker-compose.e2e.yml up -d --build --wait",
+    "stack:seed": "docker compose -p support-e2e --env-file stack.env -f ../docker-compose.prod.yml -f ../docker-compose.e2e.yml --profile seed run --rm seed",
+    "stack:logs": "docker compose -p support-e2e --env-file stack.env -f ../docker-compose.prod.yml -f ../docker-compose.e2e.yml logs --tail 200",
+    "stack:down": "docker compose -p support-e2e --env-file stack.env -f ../docker-compose.prod.yml -f ../docker-compose.e2e.yml --profile seed down -v",
+    "test": "playwright test",
+    "all": "npm run stack:up && npm run stack:seed && npm test; code=$?; npm run stack:down; exit $code"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.1",
+    "@types/node": "^26.6.6",
+    "typescript": "^7.0.2"
+  }
+}

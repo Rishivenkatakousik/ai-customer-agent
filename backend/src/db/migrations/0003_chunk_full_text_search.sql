@@ -1,0 +1,2 @@
+ALTER TABLE "knowledge_chunks" ADD COLUMN "content_search" "tsvector" GENERATED ALWAYS AS (to_tsvector('english', content)) STORED NOT NULL;--> statement-breakpoint
+CREATE INDEX "knowledge_chunks_content_search_idx" ON "knowledge_chunks" USING gin ("content_search");

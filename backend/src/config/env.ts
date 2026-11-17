@@ -22,6 +22,11 @@ const schema = z.object({
   REDIS_URL: z.string().default('redis://localhost:6379'),
 
   JWT_SECRET: secret,
+  /**
+   * Set to the old secret while rotating JWT_SECRET: sessions signed with it stay
+   * valid (new ones use JWT_SECRET). Remove it once JWT_EXPIRES_IN has passed.
+   */
+  JWT_SECRET_PREVIOUS: z.preprocess((value) => (value === '' ? undefined : value), secret.optional()),
   JWT_EXPIRES_IN: z.string().default('7d'),
   DELEGATION_JWT_SECRET: secret,
   DELEGATION_JWT_TTL_SECONDS: z.coerce.number().int().positive().default(300),
@@ -35,6 +40,12 @@ const schema = z.object({
 
   UPLOAD_DIR: z.string().default('./uploads'),
   MAX_UPLOAD_MB: z.coerce.number().positive().default(10),
+
+  /** Rate limits (requests per window). */
+  RATE_LIMIT_API_PER_MINUTE: z.coerce.number().int().positive().default(300),
+  RATE_LIMIT_AUTH_PER_15_MIN: z.coerce.number().int().positive().default(20),
+  RATE_LIMIT_CHAT_PER_MINUTE: z.coerce.number().int().positive().default(20),
+  RATE_LIMIT_UPLOAD_PER_HOUR: z.coerce.number().int().positive().default(30),
 
   /** Business rules. */
   CANCELLATION_WINDOW_HOURS: z.coerce.number().positive().default(48),

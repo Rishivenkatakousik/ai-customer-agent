@@ -45,6 +45,7 @@ type AgentResult = {
   intent: string | null;
   confidence: number | null;
   tools_used: string[];
+  tool_failures?: string[];
   sources: NonNullable<MessageMetadata['sources']>;
   escalated: boolean;
   ticket_id: number | null;
@@ -233,6 +234,7 @@ async function saveReply(conversation: Conversation, result: AgentResult): Promi
     ...(result.ticket_id ? { ticketId: result.ticket_id } : {}),
     ...(result.escalated ? { escalated: true } : {}),
     ...(result.error ? { error: result.error } : {}),
+    ...(result.tool_failures?.length ? { toolFailures: result.tool_failures } : {}),
   };
 
   return db.transaction(async (tx) => {

@@ -1,0 +1,33 @@
+# Public entry point of the production stack.
+#
+# SITE_ADDRESS is the host name people use. With a real domain (e.g. support.example.com)
+# Caddy obtains and renews a Let's Encrypt certificate by itself; ports 80 and 443 must
+# be reachable. With the default `localhost` it issues a locally-trusted certificate.
+
+{$SITE_ADDRESS:localhost} {
+	# Compress everything except the chat stream, which must reach the browser as it is written.
+	@compressible not path /api/chat /api/chat/*
+	encode @compressible zstd gzip
+
+	# The public API goes straight to the backend...
+	handle /api/* {
+		reverse_proxy backend:4000 {
+			flush_interval -1
+		}
+	}
+
+	# ...and the service-to-service API is never reachable from outside.
+	handle /internal/* {
+		respond "Not found" 404
+	}
+
+	# Everything else is the web app.
+	handle {
+		reverse_proxy frontend:3000
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+}

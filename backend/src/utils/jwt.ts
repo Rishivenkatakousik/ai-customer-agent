@@ -23,10 +23,20 @@ export function signAccessToken(user: { id: number; role: Role }): { token: stri
 }
 
 export function verifyAccessToken(token: string): { userId: number; role: Role } {
-  const claims = verify(token, env.JWT_SECRET, SESSION_AUDIENCE);
+  const claims = verifySession(token);
   const role = claims.role;
   if (role !== 'customer' && role !== 'admin') throw new UnauthorizedError('INVALID_TOKEN', 'Invalid token');
   return { userId: subjectToUserId(claims.sub), role };
+}
+
+/** Accepts the current secret and, during a rotation, the previous one. */
+function verifySession(token: string): jwt.JwtPayload {
+  try {
+    return verify(token, env.JWT_SECRET, SESSION_AUDIENCE);
+  } catch (err) {
+    if (!env.JWT_SECRET_PREVIOUS) throw err;
+    return verify(token, env.JWT_SECRET_PREVIOUS, SESSION_AUDIENCE);
+  }
 }
 
 // ---- Delegation tokens (backend -> AI service -> backend internal API) ------

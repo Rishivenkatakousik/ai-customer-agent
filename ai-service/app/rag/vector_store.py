@@ -6,6 +6,7 @@ and DELETE on this one table. That is why this is a thin SQL layer rather than
 LangChain's PGVector store, which insists on creating and owning its own tables.
 """
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -108,6 +109,80 @@ class KnowledgeVectorStore:
             if float(row["score"]) >= min_score
         ]
 
+    async def hybrid_search(
+        self,
+        query_embedding: Sequence[float],
+        query_text: str,
+        *,
+        k: int,
+        min_score: float = 0.0,
+        candidates: int = 20,
+        rrf_k: int = 60,
+    ) -> list[ScoredChunk]:
+        """Vector search and keyword search, merged with reciprocal rank fusion (RRF).
+
+        Each search ranks its best `candidates` chunks. A chunk's fused score is
+        sum(1 / (rrf_k + rank)) over the searches that found it, so a passage that both
+        mean the same thing and share the exact words wins, and one found by only one
+        of them can still make the top `k`. Only ranks are combined, never raw scores,
+        so the two scales never need calibrating against each other.
+
+        `min_score` still applies to the cosine similarity of every result, including
+        keyword-only matches: sharing a word is not enough to count as relevant.
+        Results are ordered by fused rank; `score` remains the cosine similarity.
+        """
+        terms = keyword_query(query_text)
+        vector = Vector(list(query_embedding))
+        async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                WITH semantic AS (
+                    SELECT id, row_number() OVER (ORDER BY embedding <=> %(query)s) AS rank
+                    FROM knowledge_chunks
+                    ORDER BY embedding <=> %(query)s
+                    LIMIT %(candidates)s
+                ),
+                keyword AS (
+                    SELECT id, row_number() OVER (ORDER BY ts_rank_cd(content_search, q) DESC) AS rank
+                    FROM knowledge_chunks, to_tsquery('english', %(terms)s) AS q
+                    WHERE %(terms)s <> '' AND content_search @@ q
+                    ORDER BY ts_rank_cd(content_search, q) DESC
+                    LIMIT %(candidates)s
+                ),
+                fused AS (
+                    SELECT id, sum(1.0 / (%(rrf_k)s + rank)) AS fused
+                    FROM (SELECT * FROM semantic UNION ALL SELECT * FROM keyword) ranked
+                    GROUP BY id
+                )
+                SELECT c.id, c.document_id, c.content, c.metadata,
+                       1 - (c.embedding <=> %(query)s) AS score, f.fused
+                FROM fused f JOIN knowledge_chunks c USING (id)
+                WHERE 1 - (c.embedding <=> %(query)s) >= %(min_score)s
+                ORDER BY f.fused DESC, score DESC
+                LIMIT %(k)s
+                """,
+                {
+                    "query": vector,
+                    "terms": terms,
+                    "k": k,
+                    "min_score": min_score,
+                    "candidates": candidates,
+                    "rrf_k": rrf_k,
+                },
+            )
+            rows = await cur.fetchall()
+
+        return [
+            ScoredChunk(
+                id=str(row["id"]),
+                document_id=str(row["document_id"]),
+                content=row["content"],
+                metadata=row["metadata"] or {},
+                score=float(row["score"]),
+            )
+            for row in rows
+        ]
+
     async def column_dimension(self) -> int | None:
         """The N in the table's vector(N) column, to detect a mismatch with EMBEDDING_DIM."""
         async with self._pool.connection() as conn:
@@ -120,3 +195,18 @@ class KnowledgeVectorStore:
                 )
             ).fetchone()
             return int(row[0]) if row and row[0] and row[0] > 0 else None
+
+
+_WORD = re.compile(r"[a-z0-9]+")
+
+
+def keyword_query(text: str) -> str:
+    """A safe OR-query for to_tsquery from free text: "It's cheaper now?!" -> "it | s | cheaper | now".
+
+    Only letters and digits get through, so user text can never be tsquery syntax.
+    Postgres then stems the words and drops stopwords ("now", "it") itself. OR rather
+    than AND, because a question rarely shares every word with its answer; chunks
+    sharing more words rank higher.
+    """
+    words = list(dict.fromkeys(_WORD.findall(text.lower())))[:32]
+    return " | ".join(words)

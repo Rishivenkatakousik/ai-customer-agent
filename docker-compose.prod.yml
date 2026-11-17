@@ -1,0 +1,199 @@
+# Production stack: everything in containers behind Caddy (HTTPS).
+#
+#   docker compose -f docker-compose.prod.yml up -d --build      # start (runs migrations first)
+#   docker compose -f docker-compose.prod.yml --profile seed run --rm seed   # optional demo data
+#   docker compose -f docker-compose.prod.yml logs -f backend ai-service
+#
+# Settings come from the .env file next to this file (see .env.example). Only Caddy
+# publishes ports. Postgres, Redis, the backend's internal API and the AI service are
+# reachable only from inside the stack.
+
+name: support-prod
+
+x-restart: &restart
+  restart: unless-stopped
+
+x-backend-env: &backend-env
+  NODE_ENV: production
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  BACKEND_PORT: 4000
+  # One proxy (Caddy) sits in front, so client IPs come from X-Forwarded-For.
+  TRUST_PROXY: 1
+  DATABASE_URL: postgresql://${POSTGRES_USER:-support_app}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-support}
+  REDIS_URL: redis://redis:6379
+  JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+  JWT_SECRET_PREVIOUS: ${JWT_SECRET_PREVIOUS:-}
+  JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-7d}
+  DELEGATION_JWT_SECRET: ${DELEGATION_JWT_SECRET:?DELEGATION_JWT_SECRET is required}
+  DELEGATION_JWT_TTL_SECONDS: ${DELEGATION_JWT_TTL_SECONDS:-300}
+  SERVICE_TOKEN: ${SERVICE_TOKEN:?SERVICE_TOKEN is required}
+  AI_SERVICE_DB_PASSWORD: ${AI_SERVICE_DB_PASSWORD:?AI_SERVICE_DB_PASSWORD is required}
+  FRONTEND_URL: ${PUBLIC_URL:-https://localhost}
+  AI_SERVICE_URL: http://ai-service:8000
+  UPLOAD_DIR: /data/uploads
+  MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-10}
+  CANCELLATION_WINDOW_HOURS: ${CANCELLATION_WINDOW_HOURS:-48}
+  REFUND_WINDOW_DAYS: ${REFUND_WINDOW_DAYS:-30}
+  RATE_LIMIT_API_PER_MINUTE: ${RATE_LIMIT_API_PER_MINUTE:-300}
+  RATE_LIMIT_AUTH_PER_15_MIN: ${RATE_LIMIT_AUTH_PER_15_MIN:-20}
+  RATE_LIMIT_CHAT_PER_MINUTE: ${RATE_LIMIT_CHAT_PER_MINUTE:-20}
+  RATE_LIMIT_UPLOAD_PER_HOUR: ${RATE_LIMIT_UPLOAD_PER_HOUR:-30}
+
+services:
+  postgres:
+    <<: *restart
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-support_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-support}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    <<: *restart
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  # Runs once per `up`: applies database migrations, then exits. The services wait for it.
+  migrate:
+    build:
+      context: ./backend
+      target: runtime
+    command: ["node", "dist/db/migrate.js"]
+    environment: *backend-env
+    restart: "no"
+    networks: [internal]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  backend:
+    <<: *restart
+    build:
+      context: ./backend
+      target: runtime
+    environment: *backend-env
+    volumes:
+      - uploads:/data/uploads
+    networks: [edge, internal]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  ai-service:
+    <<: *restart
+    build:
+      context: ./ai-service
+      target: runtime
+    environment:
+      APP_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      AI_SERVICE_PORT: 8000
+      # The restricted database role: knowledge_chunks and the langgraph schema only.
+      AI_DATABASE_URL: postgresql://ai_service:${AI_SERVICE_DB_PASSWORD:?AI_SERVICE_DB_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-support}
+      BACKEND_URL: http://backend:4000
+      SERVICE_TOKEN: ${SERVICE_TOKEN:?SERVICE_TOKEN is required}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      OPENAI_CHAT_MODEL: ${OPENAI_CHAT_MODEL:-gpt-4.1-mini}
+      OPENAI_CLASSIFIER_MODEL: ${OPENAI_CLASSIFIER_MODEL:-gpt-4.1-mini}
+      OPENAI_EMBEDDING_MODEL: ${OPENAI_EMBEDDING_MODEL:-text-embedding-3-small}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-1536}
+      UPLOAD_DIR: /data/uploads
+      COMPANY_NAME: ${COMPANY_NAME:-Brightcart}
+      RAG_CHUNK_SIZE: ${RAG_CHUNK_SIZE:-500}
+      RAG_CHUNK_OVERLAP: ${RAG_CHUNK_OVERLAP:-80}
+      RAG_TOP_K: ${RAG_TOP_K:-4}
+      RAG_MIN_SCORE: ${RAG_MIN_SCORE:-0.3}
+      RAG_RELATIVE_WINDOW: ${RAG_RELATIVE_WINDOW:-0.1}
+      RAG_HYBRID: ${RAG_HYBRID:-true}
+      LANGSMITH_TRACING: ${LANGSMITH_TRACING:-false}
+      LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
+      LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-customer-support-agent}
+    volumes:
+      # Reads uploaded documents; never writes them.
+      - uploads:/data/uploads:ro
+    # Not on the edge network: Caddy cannot reach it, and it publishes no ports.
+    networks: [internal]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  frontend:
+    <<: *restart
+    build:
+      context: ./frontend
+      args:
+        BACKEND_URL: http://backend:4000
+    networks: [edge]
+
+  caddy:
+    <<: *restart
+    image: caddy:2-alpine
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-localhost}
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [edge]
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+
+  # Optional, run by hand: replaces all shop data with the demo data set and loads
+  # the sample policy documents. Never part of a normal `up`.
+  seed:
+    profiles: [seed]
+    build:
+      context: ./backend
+      target: tools
+    command: ["sh", "-c", "npm run -s db:seed && npm run -s db:seed:knowledge"]
+    environment:
+      <<: *backend-env
+      NODE_ENV: development
+    volumes:
+      - uploads:/data/uploads
+      - ./seed:/app/seed:ro
+    restart: "no"
+    networks: [internal]
+    depends_on:
+      backend:
+        condition: service_healthy
+      ai-service:
+        condition: service_healthy
+
+networks:
+  # Caddy <-> the two services it serves.
+  edge:
+  # Databases and service-to-service traffic.
+  internal:
+
+volumes:
+  pgdata:
+  redisdata:
+  uploads:
+  caddy_data:
+  caddy_config:

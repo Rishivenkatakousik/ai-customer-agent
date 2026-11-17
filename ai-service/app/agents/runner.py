@@ -35,6 +35,48 @@ _CITATION = re.compile(r"\[(\d+)\]")
 _RESERVATION_SECONDS = 180.0
 
 
+#: Tool outcomes that are a normal answer ("no such order", "already shipped"), not a malfunction.
+_EXPECTED_ERRORS = frozenset(
+    {"NOT_FOUND", "ORDER_NOT_CANCELLABLE", "ORDER_NOT_REFUNDABLE", "REFUND_ALREADY_EXISTS"}
+)
+
+#: Where each lookup step files its result or error in `facts`, and the tool behind it.
+_ERROR_FACTS = {
+    "order_error": "get_order_details",
+    "orders_error": "list_my_orders",
+    "tracking_error": "track_shipment",
+    "knowledge_error": "search_knowledge_base",
+}
+_RESULT_FACTS = {
+    "cancellation_check": "check_cancellation",
+    "cancellation": "cancel_order",
+    "refunds": "check_refund_status",
+    "escalation": "escalate_to_human",
+}
+
+
+def tool_failures(facts: dict[str, Any]) -> list[str]:
+    """Names of tools that malfunctioned this turn (backend down, bad arguments, ...).
+
+    A tool that worked and reported bad news ("order not found", "cannot be
+    cancelled") is not a failure. Used for the tool success rate in metrics and evals.
+    """
+
+    def broke(error: Any) -> bool:
+        return isinstance(error, dict) and error.get("code") not in _EXPECTED_ERRORS
+
+    failed = [tool for key, tool in _ERROR_FACTS.items() if key in facts and broke(facts[key])]
+    for key, tool in _RESULT_FACTS.items():
+        result = facts.get(key)
+        if isinstance(result, dict) and result.get("ok") is False and broke(result.get("error")):
+            failed.append(tool)
+    for lookup in facts.get("lookups", []):
+        result = lookup.get("result")
+        if isinstance(result, dict) and result.get("ok") is False and broke(result.get("error")):
+            failed.append(lookup["tool"])
+    return failed
+
+
 @dataclass(frozen=True, slots=True)
 class AgentEvent:
     type: str
@@ -221,6 +263,7 @@ class AgentRunner:
             "intent": values.get("intent"),
             "confidence": values.get("confidence"),
             "tools_used": values.get("tools_used", []),
+            "tool_failures": tool_failures(values.get("facts") or {}),
             # Only the passages the reply actually cites.
             "sources": [s["citation"] for s in values.get("sources", []) if s["index"] in cited],
             "escalated": bool(values.get("escalated")),

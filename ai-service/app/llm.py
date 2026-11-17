@@ -14,6 +14,10 @@ from app.utils.errors import ConfigurationError
 
 ModelPurpose = Literal["chat", "classifier"]
 
+#: Passed explicitly: the OpenAI SDK otherwise reads OPENAI_BASE_URL from the process
+#: environment, and an empty value there (as docker compose sets) breaks every request.
+OPENAI_API_URL = "https://api.openai.com/v1"
+
 
 def _api_key(settings: Settings):
     if settings.openai_api_key is None:
@@ -28,6 +32,7 @@ def get_chat_model(
     temperature: float | None = None,
     streaming: bool = False,
     max_retries: int | None = None,
+    model: str | None = None,
 ) -> ChatOpenAI:
     """`chat` writes customer-facing replies; `classifier` does routing and extraction.
 
@@ -35,13 +40,16 @@ def get_chat_model(
     retries the call, so failures are not retried in two places.
     """
     settings = settings or get_settings()
-    model = settings.openai_classifier_model if purpose == "classifier" else settings.openai_chat_model
+    model = model or (
+        settings.openai_classifier_model if purpose == "classifier" else settings.openai_chat_model
+    )
     if temperature is None:
         temperature = 0.0 if purpose == "classifier" else 0.2
 
     return ChatOpenAI(
         model=model,
         api_key=_api_key(settings),
+        base_url=settings.openai_base_url or OPENAI_API_URL,
         temperature=temperature,
         timeout=settings.openai_timeout_seconds,
         max_retries=settings.openai_max_retries if max_retries is None else max_retries,
@@ -55,6 +63,7 @@ def get_embeddings(settings: Settings | None = None) -> OpenAIEmbeddings:
     return OpenAIEmbeddings(
         model=settings.openai_embedding_model,
         api_key=_api_key(settings),
+        base_url=settings.openai_base_url or OPENAI_API_URL,
         dimensions=settings.embedding_dim,
         chunk_size=settings.embedding_batch_size,
         timeout=settings.openai_timeout_seconds,

@@ -163,7 +163,16 @@ class AgentNodes:
         result = IntentResult.model_validate(result)
 
         order_id = result.order_id if result.order_id and 0 < result.order_id <= INT4_MAX else None
-        unclear = result.needs_clarification or result.confidence < self._settings.agent_min_confidence
+        # Order and refund questions never need a clarifying question up front: without an order
+        # number, the lookup steps list the customer's orders and ask about those instead.
+        self_resolving = result.intent in (
+            Intent.ORDER_TRACKING,
+            Intent.ORDER_CANCELLATION,
+            Intent.REFUND_STATUS,
+        )
+        unclear = (
+            result.needs_clarification and not self_resolving
+        ) or result.confidence < self._settings.agent_min_confidence
         streak = state.get("frustration_streak", 0) + 1 if result.frustrated else 0
 
         return {
@@ -181,18 +190,36 @@ class AgentNodes:
 
     async def retrieve_knowledge(self, state: AgentState, config: RunnableConfig) -> AgentState:
         emit_status("Searching our help articles…")
-        query = (state.get("search_query") or latest_customer_message(state)).strip()[:500]
-        result = await run_tool(search_knowledge_base, {"query": query}, config)
+        # Search with the classifier's standalone query AND the customer's own words. The rewrite
+        # resolves references to earlier messages; the original wording often matches the
+        # documentation better (e.g. "it's cheaper now" finds the price-match FAQ, "price drop" does not).
+        queries = [
+            q.strip()[:500]
+            for q in (state.get("search_query"), latest_customer_message(state))
+            if q and q.strip()
+        ]
+        queries = list(dict.fromkeys(queries))
         tools_used = [*state.get("tools_used", []), "search_knowledge_base"]
 
-        if not result["ok"]:
+        sources = list(state.get("sources", []))
+        found = False
+        errors = []
+        for query in queries:
+            result = await run_tool(search_knowledge_base, {"query": query}, config)
+            if not result["ok"]:
+                errors.append(result["error"])
+                continue
+            found = found or result["found"]
+            sources = _merge_sources(sources, result["results"])
+
+        if errors and len(errors) == len(queries):
             return {
-                "facts": {**state.get("facts", {}), "knowledge_error": result["error"]},
+                "facts": {**state.get("facts", {}), "knowledge_error": errors[0]},
                 "tools_used": tools_used,
             }
         return {
-            "facts": {**state.get("facts", {}), "knowledge_found": result["found"]},
-            "sources": _merge_sources(state.get("sources", []), result["results"]),
+            "facts": {**state.get("facts", {}), "knowledge_found": found},
+            "sources": sources,
             "tools_used": tools_used,
         }
 
@@ -274,23 +301,34 @@ class AgentNodes:
             f"${refund_amount:,.2f}" if isinstance(refund_amount, int | float) else "the full amount"
         )
 
+        summary = (
+            f"I can cancel order #{state['order_id']}"
+            + (f" ({', '.join(items)})" if items else "")
+            + f". You'll be refunded {refund_text} to your original payment method. "
+            "Would you like me to go ahead?"
+        )
         decision = interrupt(
             {
                 "type": "cancel_order",
                 "order_id": state["order_id"],
                 "items": items,
                 "refund_amount": refund_amount,
-                "summary": (
-                    f"I can cancel order #{state['order_id']}"
-                    + (f" ({', '.join(items)})" if items else "")
-                    + f". You'll be refunded {refund_text} to your original payment method. "
-                    "Would you like me to go ahead?"
-                ),
+                "summary": summary,
             }
         )
         # Anything other than an explicit yes counts as no.
         approved = isinstance(decision, dict) and decision.get("approved") is True
-        return {"approval": {"approved": approved}}
+        # Record the question and the answer in the conversation, so the reply (and every
+        # later turn) knows the customer was asked and what they chose.
+        answer = (
+            f"[Approved: cancel order #{state['order_id']}]"
+            if approved
+            else f"[Declined: keep order #{state['order_id']}]"
+        )
+        return {
+            "approval": {"approved": approved},
+            "messages": [AIMessage(content=summary), HumanMessage(content=answer)],
+        }
 
     async def execute_action(self, state: AgentState, config: RunnableConfig) -> AgentState:
         emit_status(f"Cancelling order #{state['order_id']}…")
