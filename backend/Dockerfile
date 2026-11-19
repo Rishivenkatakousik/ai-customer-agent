@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM node:24-slim AS base
+FROM node:24.22.3-slim AS base
 WORKDIR /app/backend
 
 # All dependencies (including dev) for compiling.

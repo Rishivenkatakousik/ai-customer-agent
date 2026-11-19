@@ -28,7 +28,7 @@ x-backend-env: &backend-env
   DELEGATION_JWT_TTL_SECONDS: ${DELEGATION_JWT_TTL_SECONDS:-300}
   SERVICE_TOKEN: ${SERVICE_TOKEN:?SERVICE_TOKEN is required}
   AI_SERVICE_DB_PASSWORD: ${AI_SERVICE_DB_PASSWORD:?AI_SERVICE_DB_PASSWORD is required}
-  FRONTEND_URL: ${PUBLIC_URL:-https://localhost}
+  FRONTEND_URL: ${PUBLIC_URL:?PUBLIC_URL is required (e.g. https://support.example.com)}
   AI_SERVICE_URL: http://ai-service:8000
   UPLOAD_DIR: /data/uploads
   MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-10}
@@ -42,7 +42,7 @@ x-backend-env: &backend-env
 services:
   postgres:
     <<: *restart
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:0.8.7-pg16
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-support_app}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
@@ -58,7 +58,7 @@ services:
 
   redis:
     <<: *restart
-    image: redis:7-alpine
+    image: redis:7.4.12-alpine
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redisdata:/data
@@ -146,9 +146,9 @@ services:
 
   caddy:
     <<: *restart
-    image: caddy:2-alpine
+    image: caddy:2.11.9-alpine
     environment:
-      SITE_ADDRESS: ${SITE_ADDRESS:-localhost}
+      SITE_ADDRESS: ${SITE_ADDRESS:?SITE_ADDRESS is required (e.g. support.example.com)}
     ports:
       - "${HTTP_PORT:-80}:80"
       - "${HTTPS_PORT:-443}:443"
