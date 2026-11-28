@@ -15,6 +15,12 @@ import { authService } from "@/services/auth";
 
 import { Field } from "./field";
 
+/** Seeded demo logins (`npm run db:seed` in backend/). Shown only in local development. */
+const DEMO_ACCOUNTS = [
+  { label: "Demo customer", email: "demo@example.com", password: "Demo1234!" },
+  { label: "Demo admin", email: "admin@example.com", password: "Admin1234!" },
+] as const;
+
 /** Only same-site paths are accepted as a post-login destination. */
 export function safeNext(value: string | null, role: "customer" | "admin") {
   if (!value || !value.startsWith("/") || value.startsWith("//")) return homeFor(role);
@@ -43,6 +49,26 @@ export function LoginForm() {
         <CardTitle>Sign in</CardTitle>
         <CardDescription>Get help with your orders, refunds and questions.</CardDescription>
       </CardHeader>
+      {process.env.NODE_ENV === "development" && (
+        // Local development only: `next build` strips this block, so the demo logins never ship.
+        <div className="flex gap-2 px-6">
+          {DEMO_ACCOUNTS.map((account) => (
+            <Button
+              key={account.email}
+              type="button"
+              variant="outline"
+              size="sm"
+              className="flex-1"
+              onClick={() => {
+                setEmail(account.email);
+                setPassword(account.password);
+              }}
+            >
+              {account.label}
+            </Button>
+          ))}
+        </div>
+      )}
       <form
         onSubmit={(event) => {
           event.preventDefault();
