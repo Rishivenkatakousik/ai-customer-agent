@@ -1,357 +1,403 @@
 # AI Customer Support Agent
 
-A full-stack AI customer support platform: the agent answers from company documents (RAG), looks up orders, shipments and refunds through backend APIs, cancels orders only after the customer approves, and escalates to a human when it should.
+A full-stack customer support platform where an AI agent answers shoppers from company policy documents, looks up their orders, shipments and refunds, cancels an order **only after the customer explicitly approves**, and hands the conversation to a human when it should.
 
-- `idea.md` — the project brief
-- `plan.md` — the implementation plan (milestones M0–M5)
+Three services and a database, all in one Docker Compose stack:
+
+- **Customers** chat with the agent, track orders, request refunds and open support tickets.
+- **Admins** review every conversation, manage tickets, approve refunds, maintain the knowledge base and watch agent metrics.
+- **The agent** is a LangGraph workflow that can only act through the backend's internal API, with a short-lived token that names the customer it is acting for.
+
+## Contents
+
+1. [Features](#features)
+2. [Tech stack](#tech-stack)
+3. [Architecture](#architecture)
+4. [Security](#security)
+5. [Getting started (local development)](#getting-started-local-development)
+6. [Project structure](#project-structure)
+7. [API reference](#api-reference)
+
+---
+
+## Features
+
+### Customers
+
+- **Streaming chat** with the agent. Status lines show what it is doing ("Looking up order #1004…"), replies stream in token by token, and policy answers carry numbered citations `[1]` that link to the source passages.
+- **Orders**: list and filter orders, view a tracking timeline, cancel an eligible order, and request a refund for a delivered one.
+- **Approval card**: a cancellation pauses the chat until the customer clicks *Yes, cancel it* or *No, keep it*. The state survives a page reload or a server restart.
+- **Support tickets**: open one from the dialog or ask the agent; the agent can also escalate.
+- **Dashboard** with recent orders, open tickets and conversations.
+
+### Admins
+
+- **Overview**: counts and the list of escalated conversations.
+- **Conversations**: full transcripts with, for every agent reply, the intent, tools called, sources, token counts and latency.
+- **Tickets**: change status and priority inline; resolving a linked ticket returns the conversation to the agent.
+- **Customers**: customer detail with order and refund history; approve or decline pending refunds.
+- **Knowledge base**: upload PDF, DOCX or TXT files, watch processing status, reprocess or delete documents.
+- **Agent performance**: metrics charts with a date range and a table view.
+
+### What the agent can and cannot do
+
+| The agent can | The agent cannot |
+|---|---|
+| Answer policy and FAQ questions from the knowledge base, with citations | Invent policy. If the documents do not cover a question, it says so |
+| Look up the signed-in customer's orders, shipments, refunds and products | See another customer's data. Identity is never a tool argument |
+| Check whether an order can be cancelled and explain why not | Cancel without an explicit yes from the customer |
+| Create a support ticket and escalate the conversation to a human | Issue refunds (it can only report refund status) |
+| Ask a clarifying question when a request is unclear | Act when its confidence in the intent is low |
+
+---
+
+## Tech stack
+
+| Layer | Technology | Role |
+|---|---|---|
+| Frontend | Next.js 16 (App Router, Cache Components), React 19, TypeScript, Tailwind CSS 4, shadcn/ui on Base UI, TanStack Query, Recharts | Customer and admin web app |
+| Backend | Node.js 24, Express 5, TypeScript, Drizzle ORM, Zod, pino, argon2, jsonwebtoken, helmet, express-rate-limit | Authentication, all business data, validation, business rules |
+| AI service | Python 3.13, FastAPI, LangGraph, LangChain (`langchain-openai`, `langchain-text-splitters`), psycopg, pgvector, structlog | Intent classification, retrieval (RAG), tool execution, agent workflow |
+| LLM provider | OpenAI only: `gpt-4.1-mini` (chat and classifier), `text-embedding-3-small` (embeddings), `gpt-4.1` (eval grader) | Language and embeddings |
+| Database | PostgreSQL 16 with pgvector and full-text search | Business data, vectors, agent checkpoints, chunk search |
+| Cache | Redis 7 | Rate-limit counters |
+| Reverse proxy | Caddy 2 | HTTPS (automatic Let's Encrypt), routing, blocks `/internal/*` |
+| Containers | Docker, Docker Compose | Local infrastructure and the production stack |
+| Quality | Vitest, pytest, Playwright, ESLint, ruff, GitHub Actions | Tests, linting, end-to-end checks, CI |
+
+---
 
 ## Architecture
 
-```
-Next.js (frontend) → Node/Express API (backend) → Python FastAPI + LangGraph (ai-service)
-                            ↑                                │
-                            └──── internal business APIs ────┘
-                            ↓
-                  PostgreSQL + pgvector, Redis
+```mermaid
+flowchart LR
+    Browser -->|HTTPS| Caddy
+    Caddy -->|/api/*| Backend
+    Caddy -->|everything else| Frontend
+    Caddy -.->|/internal/* → 404| X((blocked))
+    Frontend -->|/api/* proxied| Backend
+    Backend -->|/internal/v1 + service token| AI["AI service<br/>(FastAPI + LangGraph)"]
+    AI -->|internal business APIs<br/>service token + delegated token| Backend
+    Backend --> PG[("PostgreSQL 16<br/>+ pgvector")]
+    Backend --> Redis[("Redis 7")]
+    AI --> PG
+    AI -->|embeddings, chat| OpenAI["OpenAI API"]
 ```
 
-| Part | Stack | Owns |
+### Services
+
+| Service | Owns | Does not do |
 |---|---|---|
-| `frontend/` | Next.js, TypeScript, Tailwind, shadcn/ui | Customer chat, orders, tickets, admin dashboard |
-| `backend/` | Node.js, Express, Drizzle ORM | Auth, all business data and mutations, validation |
-| `ai-service/` | Python, FastAPI, LangChain, LangGraph | Intent classification, RAG, tools, agent workflow |
-| Infra | PostgreSQL 16 + pgvector, Redis 7 | Data, vectors, checkpoints, rate limiting |
+| `frontend/` | The customer and admin UI. Renders data it fetches from the backend | Authorise anything. `proxy.ts` only decides where to redirect people |
+| `backend/` | Users and sessions, products, orders, refunds, tickets, conversations, the knowledge-document record, audit data. Every mutation and every ownership check | Call OpenAI |
+| `ai-service/` | The agent: intent classification, retrieval, tool calls, the LangGraph checkpoints, document chunking and embedding | Read business tables directly. It has no database access to them |
+| PostgreSQL | Everything persistent. Schemas: `public` (business data, `knowledge_chunks`), `langgraph` (agent checkpoints) | |
+| Redis | Rate-limit counters | Any business state |
 
-OpenAI is the only LLM and embedding provider. The AI service has no direct access to business tables; it calls the Node backend's internal APIs.
+**Data ownership rule:** the backend is the only writer of business data. The AI service reaches it through `/internal/v1`, which mirrors the order, refund, ticket and product routes. The database role used by the AI service is restricted to `knowledge_chunks` (select, insert, delete) and the `langgraph` schema. See [Security](#security).
 
-## Prerequisites
+### One chat turn
 
-- Docker (with Compose v2)
-- Node.js 20+ and npm (from Milestone 1)
-- Python 3.12+ and [uv](https://docs.astral.sh/uv/) (from Milestone 2)
-- An OpenAI API key (from Milestone 2)
+1. The browser posts a message to `POST /api/chat`. The backend checks the session and the conversation's ownership, stores the user message, and mints a **delegation token** naming the customer and conversation (valid for `DELEGATION_JWT_TTL_SECONDS`, default 300).
+2. The backend forwards the message to the AI service with the service token and the delegation token. The AI service runs the LangGraph workflow.
+3. Each tool call is an HTTP request back to `/internal/v1`, carrying both tokens. The backend re-checks the customer's rights on every call.
+4. Progress and tokens are streamed as server-sent events, through the backend and the frontend proxy, to the browser.
+5. The finished reply, its citations and any approval request are stored. Only the reply, citations and approval request reach the customer; the agent's internal metadata stays with the admin views.
 
-## Getting started
+### Agent workflow
+
+```mermaid
+flowchart TD
+    START((start)) --> CLASSIFY
+
+    CLASSIFY["<b>classify_intent</b><br/>one structured model call"]
+    CLASSIFY -->|error| RESPOND
+    CLASSIFY -->|clarification needed| RESPOND
+    CLASSIFY -->|HUMAN_ESCALATION or 2+ frustrated messages| ESCALATE
+    CLASSIFY -->|FAQ| RETRIEVE
+    CLASSIFY -->|ORDER_TRACKING or ORDER_CANCELLATION| ORDER
+    CLASSIFY -->|REFUND_STATUS| REFUND
+    CLASSIFY -->|PRODUCT_INFORMATION or GENERAL_SUPPORT| SUPPORT
+
+    subgraph Knowledge["Policy questions"]
+        RETRIEVE["<b>retrieve_knowledge</b><br/>hybrid search: vector + full-text"]
+    end
+
+    subgraph Orders["Orders"]
+        ORDER["<b>order_lookup</b>"]
+        ORDER -->|order not found or unclear| RESPOND
+        ORDER -->|tracking| SHIPMENT["<b>shipment_lookup</b>"]
+        ORDER -->|cancellation| ELIGIBLE["<b>check_eligibility</b>"]
+        ELIGIBLE -->|not eligible| RESPOND
+        ELIGIBLE -->|eligible| APPROVAL
+        APPROVAL{{"<b>human_approval</b><br/>run pauses for the customer"}}
+        APPROVAL -->|declined| RESPOND
+        APPROVAL -->|approved| CANCEL["<b>execute_action</b><br/>cancel order"]
+    end
+
+    REFUND["<b>refund_lookup</b><br/>status only, never issues refunds"]
+
+    subgraph Support["General support"]
+        SUPPORT["<b>support_agent</b>"]
+        SUPPORT -->|wants a tool| TOOLS["<b>support_tools</b>"]
+        TOOLS --> SUPPORT
+        SUPPORT -->|no tool call, or step limit reached| RESPOND
+    end
+
+    ESCALATE["<b>escalate</b><br/>creates a ticket, stops AI replies"]
+
+    RETRIEVE --> RESPOND
+    SHIPMENT --> RESPOND
+    REFUND --> RESPOND
+    CANCEL --> RESPOND
+    ESCALATE --> RESPOND
+    RESPOND["<b>generate_response</b><br/>grounded reply, citations"] --> END((end))
+
+    classDef write fill:#fde2e2,stroke:#b42318,color:#000
+    classDef gate fill:#fff4d6,stroke:#b54708,color:#000
+    class CANCEL write
+    class APPROVAL gate
+```
+
+**Reading the diagram**
+
+- Every path ends in `generate_response`, so a turn always produces a reply.
+- `execute_action` (the only step that changes an order) can be reached only through `human_approval`, with an explicit yes. The general-support agent never gets the cancel tool.
+- Any step that fails hands over to an error handler, which still produces a reply. Model calls are retried first.
+- Support tool use is bounded by `AGENT_MAX_PLANNER_STEPS` (default 3 rounds).
+
+- **One model call classifies** the message (intent, order number, search query, frustration) with OpenAI structured outputs. Low-confidence results (below `AGENT_MIN_CONFIDENCE`, default 0.5) get a clarifying question instead of an action.
+- **Cancellation is gated.** `execute_action` is reachable only through `human_approval`, which pauses the run with a LangGraph interrupt. The general-support agent is never given the cancel tool.
+- **Checkpoints** are written to PostgreSQL (`langgraph` schema) after every step, keyed by conversation id. This is the agent's memory across turns and why a pending approval survives a restart.
+- **Grounded replies.** The reply writer may use only what was looked up this turn and the retrieved passages. A policy question with no matching documentation returns "I don't have that information" without calling a model.
+- **Failures end in a reply, not a hang.** Transient model errors are retried (`AGENT_LLM_MAX_ATTEMPTS`). If a step still fails, the customer gets a fixed apology and the conversation continues normally afterwards.
+- **Escalation stops the AI.** Once a conversation is `escalated`, further messages are stored for the support team and answered with a fixed note. Resolving the linked ticket hands the conversation back.
+
+The agent's tools (`ai-service/app/tools/`): `search_knowledge_base`, `list_my_orders`, `get_order_details`, `track_shipment`, `check_cancellation`, `check_refund_status`, `search_products`, `create_support_ticket`, `escalate_to_human`, `cancel_order` (approval-gated, see above).
+
+### Knowledge base ingestion
+
+1. An admin uploads a file to `POST /api/knowledge/upload`. The backend checks the extension and MIME type, stores the file in `UPLOAD_DIR` under a random name, and records the document as `pending`.
+2. The backend calls the AI service's `POST /agent/ingest` with the document id.
+3. The AI service extracts the text, splits it (`RAG_CHUNK_SIZE`, `RAG_CHUNK_OVERLAP`), embeds the chunks with OpenAI, and writes them to `knowledge_chunks`. It reports `processing`, then `ready` or `failed` to the backend.
+4. If processing failed (for example, the AI service was down), fix the cause and call `POST /api/knowledge/documents/:id/reprocess`.
+
+### Retrieval
+
+Policy search is **hybrid**: vector similarity (pgvector, cosine) and Postgres full-text search, merged with reciprocal rank fusion. A passage that shares the question's exact words can surface even when its embedding scores lower. Results must clear a minimum similarity (`RAG_MIN_SCORE`, default 0.3), so off-topic questions return nothing. The full-text column is generated and indexed by Postgres. Turn hybrid search off with `RAG_HYBRID=false`.
+
+---
+
+## Security
+
+### Trust boundaries
+
+| Boundary | Protection |
+|---|---|
+| Browser → Caddy | HTTPS with automatic certificates; HSTS header; the server header is removed |
+| Public internet → `/internal/*` | Caddy returns 404 for `/internal/*`. Only the backend's internal routes are unreachable from outside |
+| Backend → AI service | Shared secret in `X-Service-Token`, compared in constant time (SHA-256 digests with `timingSafeEqual` / `hmac.compare_digest`) |
+| AI service → backend internal API | Two layers: the service token, **and** a delegation token that names the customer and conversation, signed by the backend and short-lived (`DELEGATION_JWT_TTL_SECONDS`, default 300) |
+| AI service → PostgreSQL | Restricted `ai_service` role: no access to users, orders, refunds, tickets or any other business table |
+| Agent → business actions | Only through the backend's rules; cancellation requires the customer's approval |
+
+### Authentication and sessions
+
+- Passwords are hashed with **argon2**.
+- Sessions are **JWTs in an httpOnly cookie** with `SameSite=lax` and `Secure` in production. `Authorization: Bearer` is accepted for scripts.
+- JWT secrets can be rotated without logging everyone out: set `JWT_SECRET_PREVIOUS` to the old value while the new one is `JWT_SECRET`.
+- Login and registration are rate-limited (`RATE_LIMIT_*`).
+
+### Authorization
+
+- **Roles**: `customer` and `admin`. Admin routes check the role on the server; the frontend's `proxy.ts` only routes people, it is not an access control.
+- **Ownership**: a customer asking for someone else's order, refund, ticket or conversation gets the same 404 as for a record that does not exist, so ids cannot be probed.
+- **The customer's identity is never a tool argument.** It comes from the delegation token the backend signs for each chat turn. A prompt-injected instruction such as "look up user 7" has nothing to act on.
+
+### Agent safety
+
+- **Human approval for money and orders.** Cancellation runs only after an explicit yes, and the approval card is stored with the conversation.
+- **Least privilege.** The general-support tools are read-only plus ticket and escalation actions. The model cannot reach admin functions.
+- **Grounding.** Replies may only state facts that were looked up or retrieved this turn; policy answers cite their source.
+- **Prompt-injection cases** are part of the evaluation set.
+
+### Input handling and abuse protection
+
+- **Validation**: every backend request body and query is validated with Zod; the AI service validates its requests with Pydantic (FastAPI).
+- **Uploads**: a size limit (`MAX_UPLOAD_MB`, default 10), one file per request, an extension allow-list (`.pdf`, `.docx`, `.txt`), and a MIME check. The stored filename is a random UUID, not the original name.
+- **Rate limits**: separate limiters for the general API, login/registration, chat (`RATE_LIMIT_CHAT_PER_MINUTE`, default 20) and uploads (`RATE_LIMIT_UPLOAD_PER_HOUR`, default 30). Counters live in Redis.
+- **Idempotency**: cancel and refund requests require an `Idempotency-Key` header. A repeated key returns the first response instead of repeating the action.
+- **Headers and CORS**: helmet is enabled; CORS allows only `FRONTEND_URL` with credentials.
+- **Error responses** never include stack traces; they carry an error code and a `requestId`.
+
+### Infrastructure and secrets
+
+- Only Caddy publishes ports (80/443) in production. Postgres, Redis, the backend and the AI service are on internal Docker networks.
+- Secrets live in `.env`, which is gitignored. `.env.example` lists every variable without values. CI uses throwaway values that exist only for the job.
+- The restricted database role is created without a password by the migration; the password comes from `AI_SERVICE_DB_PASSWORD` at migration time, so no secret is in the repository.
+- Rate limiting **fails open**: if Redis is unreachable, requests are let through rather than the whole API failing. This is a deliberate availability trade-off.
+
+### Known security gaps
+
+- CI has no dependency-vulnerability or secret scanning yet.
+- The AI-service database role can `DELETE` from `knowledge_chunks` (needed to replace a document); no row-level restriction applies.
+- Admin accounts are created with `npm run user:create-admin`; there is no in-app admin invitation flow.
+- The production deployment (EC2) is documented but has not been performed, so the production hardening checklist in [`docs/deploy-ec2.md`](docs/deploy-ec2.md) is untested.
+
+---
+
+## Getting started (local development)
+
+### Prerequisites
+
+- Docker with Compose v2
+- Node.js 24 and npm
+- Python 3.13 and [uv](https://docs.astral.sh/uv/)
+- An OpenAI API key (needed for chat and document embedding)
+
+### Steps
 
 ```bash
-cp .env.example .env        # then set the secrets (openssl rand -hex 32) and OPENAI_API_KEY
-docker compose up -d        # postgres (pgvector) + redis
-docker compose ps           # both should show "healthy"
+cp .env.example .env         # set JWT_SECRET, DELEGATION_JWT_SECRET, SERVICE_TOKEN, AI_SERVICE_DB_PASSWORD
+                             # (openssl rand -hex 32) and OPENAI_API_KEY
+docker compose up -d         # PostgreSQL (pgvector) and Redis
+docker compose ps            # both should show "healthy"
 
 cd backend
 npm install
-npm run db:migrate          # create tables, pgvector, and the restricted ai_service role
-npm run db:seed             # demo shop: 21 users, 30 products, 100 orders (replaces existing data)
-npm run dev                 # http://localhost:4000
-```
+npm run db:migrate           # schema, pgvector, the restricted ai_service role
+npm run db:seed              # demo shop: 21 users, 30 products, 100 orders (replaces existing data)
+npm run dev                  # http://localhost:4000
 
-In a second terminal, start the AI service and load the sample policy documents:
-
-```bash
+# second terminal
 cd ai-service
-uv sync                     # installs Python 3.13 dependencies into .venv
-uv run python -m app        # http://localhost:8000  (needs OPENAI_API_KEY in .env to embed documents)
+uv sync                      # Python 3.13 dependencies into .venv
+uv run python -m app         # http://localhost:8000
 
 cd ../backend
-npm run db:seed:knowledge   # uploads seed/knowledge/* and waits until each is "ready"
+npm run db:seed:knowledge    # uploads seed/knowledge/* and waits until each is "ready"
+
+# third terminal
+cd frontend
+npm install
+cp .env.example .env.local   # BACKEND_URL defaults to http://localhost:4000
+npm run dev                  # http://localhost:3000
 ```
 
-Demo logins created by the seed:
+Stop the infrastructure with `docker compose down`. Add `-v` to delete the database and Redis data too.
+
+### Demo accounts
 
 | Role | Email | Password |
 |---|---|---|
 | Admin | `admin@example.com` | `Admin1234!` |
 | Customer | `demo@example.com` | `Demo1234!` |
 
-The demo customer owns orders #1001 to #1010, one for each situation the agent has to handle (cancellable, past the cancellation window, in transit, delivered, refunded, and so on).
+Customers land on `/dashboard`, admins on `/admin`. Any other seeded customer uses `Password123!`; find their email on the admin Customers page.
 
-Stop the infrastructure with `docker compose down` (add `-v` to also delete the database and Redis data).
+The demo customer owns orders **#1001–#1010**, one for each situation the agent must handle:
 
-## Backend (`backend/`)
+| Order | Situation | Expected |
+|---|---|---|
+| 1001 | Pending, placed 2 h ago | Can be cancelled |
+| 1002 | Processing, placed 20 h ago | Can be cancelled |
+| 1003 | Processing, placed 5 days ago | Cancel refused: window expired |
+| 1004 | Shipped, in transit | Tracking shows; cancel refused |
+| 1006 | Delivered | Refund button shows |
+| 1007 | Delivered, refund processed | Refund shown as processed |
+| 1009 | Cancelled | Refund approved |
+| 1010 | Delivered, refund pending | Admin can approve it |
+
+Cancelling 1001 or 1002 changes data. To reset, run `npm run db:seed` in `backend/`.
+
+---
+
+## Project structure
 
 ```
-backend/
-├── src/
-│   ├── server.ts        starts the HTTP listener, graceful shutdown
-│   ├── app.ts           builds the Express app (used by server.ts and by tests)
-│   ├── config/          environment parsing and validation
-│   ├── db/              Drizzle schema, migrations, seed, connection
-│   ├── routes/          thin HTTP handlers, one file per resource
-│   ├── services/        business logic and ownership checks
-│   ├── middleware/      auth, roles, internal auth, rate limits, idempotency, uploads, errors
-│   ├── validators/      zod schemas for every request
-│   ├── utils/           errors, JWT, passwords, logging, Redis
-│   └── types/           shared types
-└── tests/               API tests (run against a separate `<db>_test` database)
+customer-support-agent/
+├── backend/            Express API, Drizzle schema and migrations, tests
+├── ai-service/         FastAPI + LangGraph agent, RAG, evals, tests
+├── frontend/           Next.js customer and admin app
+├── e2e/                Playwright end-to-end tests and the stack scripts
+├── seed/knowledge/     sample policy documents loaded by the seed
+├── docs/               deployment guide (EC2)
+├── .github/workflows/  CI
+├── docker-compose.yml        local infrastructure: PostgreSQL + Redis
+├── docker-compose.prod.yml   full production stack
+├── docker-compose.e2e.yml    overrides used by the end-to-end stack
+├── Caddyfile           HTTPS and routing for the production stack
+└── .env.example        every configuration variable, documented
 ```
 
-To add a resource: a schema table in `db/schema.ts`, a validator, a service, a router, and one line in `routes/index.ts`.
+Inside the services:
 
-| Command | What it does |
+| Path | Contents |
 |---|---|
-| `npm run dev` | Start with reload |
-| `npm test` | Run the test suite (needs `docker compose up -d`) |
-| `npm run typecheck` | Type-check without building |
-| `npm run build` / `npm start` | Compile to `dist/` and run it |
-| `npm run db:generate` | Create a migration after editing `db/schema.ts` |
-| `npm run db:migrate` | Apply migrations |
-| `npm run db:migrate:test` | Prepare the test database (the AI service's tests use it too) |
-| `npm run db:seed` | Reset and reload demo data |
-| `npm run db:seed:knowledge` | Load the sample policy documents (add `-- --force` to replace them) |
+| `backend/src/routes/` | One thin HTTP router per resource |
+| `backend/src/services/` | Business logic and ownership checks |
+| `backend/src/validators/` | Zod schemas for every request |
+| `backend/src/middleware/` | Auth, roles, internal auth, rate limits, idempotency, uploads, errors |
+| `backend/src/db/` | Drizzle schema, migrations, seed data, connection |
+| `ai-service/app/agents/` | LangGraph state, nodes, routing, prompts, graph, runner |
+| `ai-service/app/rag/` | Ingestion, embeddings, vector store, retriever, grounded QA |
+| `ai-service/app/tools/` | The agent's tools, one file per area |
+| `ai-service/app/llm.py` | The only place OpenAI models are created |
+| `ai-service/evals/` | Evaluation dataset, runner and scoring |
+| `frontend/app/` | Routes: `(auth)/`, `(customer)/`, `admin/`. Each page renders one component |
+| `frontend/components/` | Feature components, layout, shared states, shadcn/ui primitives |
+| `frontend/services/` | One module per backend resource |
+| `frontend/proxy.ts` | Route guard that sends people to the right area |
 
-### API
+To add a backend resource: a table in `db/schema.ts`, a validator, a service, a router, and one line in `routes/index.ts`.
 
-All responses are JSON: `{ "data": ... }`, lists add `"pagination"`, errors are `{ "error": { "code", "message", "details?" }, "requestId" }`.
+---
+
+## API reference
+
+All responses are JSON: `{ "data": ... }`; lists add `"pagination"`. Errors are `{ "error": { "code", "message", "details?" }, "requestId" }`.
 
 | Area | Routes |
 |---|---|
 | Auth | `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me` |
 | Products | `GET /api/products`, `GET /api/products/:id` |
-| Orders | `GET /api/orders`, `GET /api/orders/:id`, `GET /api/orders/:id/tracking`, `GET /api/orders/:id/cancellation-eligibility`, `POST /api/orders/:id/cancel` |
-| Refunds | `GET /api/refunds`, `GET /api/refunds/:id`, `POST /api/refunds` |
+| Orders | `GET /api/orders`, `GET /api/orders/:id`, `GET /api/orders/:id/tracking`, `GET /api/orders/:id/cancellation-eligibility`, `POST /api/orders/:id/cancel` (idempotent) |
+| Refunds | `GET /api/refunds`, `GET /api/refunds/:id`, `POST /api/refunds` (idempotent) |
 | Tickets | `POST /api/tickets`, `GET /api/tickets`, `GET /api/tickets/:id`, `PATCH /api/tickets/:id` (admin) |
-| Chat | `POST /api/chat`, `POST /api/chat/:id/resume` (both stream server-sent events, see below) |
+| Chat | `POST /api/chat`, `POST /api/chat/:id/resume` (both stream server-sent events) |
 | Conversations | `GET /api/conversations`, `GET /api/conversations/:id/messages` |
 | Knowledge (admin) | `POST /api/knowledge/upload`, `GET /api/knowledge/documents`, `POST /api/knowledge/documents/:id/reprocess`, `DELETE /api/knowledge/documents/:id` |
 | Admin | `GET /api/admin/conversations[/:id]`, `GET /api/admin/customers[/:id]`, `GET /api/admin/metrics`, `PATCH /api/admin/refunds/:id` |
-| Internal (AI service only) | `/internal/v1/...` mirrors the order, refund, ticket and product routes, plus conversation escalation and the ingestion status callback |
+| Internal (AI service only) | `/internal/v1/...`: the order, refund, ticket and product routes, conversation escalation, and the ingestion status callback |
 
-Rules worth knowing:
+AI service endpoints (all except health need `X-Service-Token`; chat endpoints also need the delegation token as `Authorization: Bearer`):
 
-- **Sessions** are a JWT in an httpOnly cookie (`Authorization: Bearer` also works for scripts).
-- **Ownership**: a customer asking for someone else's order, refund, ticket or conversation gets the same 404 as for one that does not exist.
-- **Cancel and refund requests need an `Idempotency-Key` header.** Repeating a key returns the first response instead of doing the work twice.
-- **Internal routes** need the `X-Service-Token` secret, and routes that act for a customer also need a short-lived delegated token signed by the backend. The agent never gets admin rights.
-- **Cancellation**: order is pending or processing, not yet with the carrier, and within `CANCELLATION_WINDOW_HOURS` (default 48). **Refunds**: delivered within `REFUND_WINDOW_DAYS` (default 30) and no refund already open.
+| Endpoint | Purpose |
+|---|---|
+| `GET /agent/health` | Liveness, database reachability, whether the OpenAI key is set |
+| `POST /agent/chat` | Run the agent on a message; streams events |
+| `POST /agent/resume` | Continue a turn waiting for the customer's approval |
+| `GET /agent/conversations/{id}` | What the agent holds for a conversation, including a pending approval |
+| `POST /agent/ingest` | Process an uploaded document (called by the backend) |
+| `POST /agent/knowledge/search` | Raw retrieval with scores |
+| `POST /agent/knowledge/ask` | Answer from the knowledge base only, with citations |
 
-### Chat
+### Chat stream events
 
-`POST /api/chat` with `{ "message": "...", "conversationId"?: "<uuid>" }` sends a message (omit `conversationId` to start a conversation). `POST /api/chat/:id/resume` with `{ "approved": true | false }` answers an approval request. Both respond with `text/event-stream`:
+`POST /api/chat` with `{ "message": "...", "conversationId"?: "<uuid>" }`, and `POST /api/chat/:id/resume` with `{ "approved": true | false }`. Both respond with `text/event-stream`:
 
 | Event | Data | Meaning |
 |---|---|---|
 | `conversation` | `conversationId`, `title`, `status`, `userMessageId` | Always first |
-| `status` | `message` | What the agent is doing ("Looking up order #1004…") |
-| `token` | `text` | The reply as it is written; append the pieces |
+| `status` | `message` | What the agent is doing |
+| `token` | `text` | Part of the reply; append the pieces |
 | `interrupt` | `messageId`, `type`, `order_id`, `items`, `refund_amount`, `summary` | The agent needs the customer's approval |
-| `done` | `messageId`, `message`, `sources`, `awaitingApproval`, `conversationStatus`, `ticketId` | The turn is complete; `message` is the full reply |
+| `done` | `messageId`, `message`, `sources`, `awaitingApproval`, `conversationStatus`, `ticketId` | Turn complete; `message` is the full reply |
 | `error` | `code`, `message` | Sent instead of `done` if the assistant could not answer |
+
+Requests that can be refused (unknown conversation, invalid body, approval still pending) get a normal JSON error before streaming starts. While an approval is pending, new messages get `409 APPROVAL_PENDING`.
 
 ```bash
 curl -N -X POST localhost:4000/api/chat -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{"message":"Where is order 1004?"}'
 ```
-
-- Requests that can be refused (unknown conversation, invalid body, an approval still pending) get a normal JSON error before any streaming starts.
-- While an approval is pending (`awaiting_approval`) new messages are refused with `409 APPROVAL_PENDING`; the customer has to approve or decline first.
-- Once a conversation is `escalated`, the AI stops replying in it. Further messages are stored for the support team and answered with a fixed note. Resolving the ticket hands the conversation back.
-- Each reply is stored with how it was produced (intent, tools, sources, token counts, latency) for the admin views. Customers only ever receive the reply, its citations and any approval request.
-
-## AI service (`ai-service/`)
-
-```
-ai-service/
-├── app/
-│   ├── main.py          builds the FastAPI app
-│   ├── config.py        settings from the environment
-│   ├── llm.py           the only place OpenAI chat and embedding models are created
-│   ├── api/             HTTP routes, request/response schemas, error envelope
-│   ├── agents/          the LangGraph workflow: state, nodes, routing, prompts, graph, runner
-│   ├── rag/             ingestion (load + split), embeddings, vector store, retriever, grounded QA
-│   ├── tools/           the agent's tools, one file per area
-│   ├── services/        backend client, ingestion pipeline, database pool, shared-object container
-│   └── utils/           logging, request ids, errors
-├── scripts/             build_seed_docs.py (regenerates seed/knowledge)
-├── tests/
-├── pyproject.toml       dependencies (managed with uv; requirements.txt is exported from it)
-└── requirements.txt
-```
-
-| Command | What it does |
-|---|---|
-| `uv run python -m app` | Start with reload |
-| `uv run pytest` | Run the tests (needs `docker compose up -d` and `npm run db:migrate:test` in `backend/`) |
-| `uv run pytest -m live` | Also run the checks that call the real OpenAI API |
-| `uv run ruff check . && uv run ruff format .` | Lint and format |
-
-| Endpoint | Purpose |
-|---|---|
-| `GET /agent/health` | Liveness, database reachability, whether the OpenAI key is set |
-| `POST /agent/chat` | Run the agent on a customer message; streams `status`, `token`, `interrupt`, `done` events |
-| `POST /agent/resume` | Continue a turn that is waiting for the customer's approval |
-| `GET /agent/conversations/{id}` | What the agent holds for a conversation, including a pending approval |
-| `POST /agent/ingest` | Start processing an uploaded document (called by the backend) |
-| `POST /agent/knowledge/search` | Raw retrieval for a query, with scores |
-| `POST /agent/knowledge/ask` | Answer a question from the knowledge base only, with citations |
-
-Everything except health requires the `X-Service-Token` header, and the chat endpoints also need the customer's delegated token as `Authorization: Bearer`. The service is meant to be reachable by the backend only.
-
-### The agent
-
-```
-START -> classify_intent
-  FAQ                   -> retrieve_knowledge ------------------------------> generate_response
-  ORDER_TRACKING        -> order_lookup -> shipment_lookup -----------------> generate_response
-  ORDER_CANCELLATION    -> order_lookup -> check_eligibility
-                             eligible -> human_approval (pauses for the customer)
-                                           approved -> execute_action ------> generate_response
-                                           declined ------------------------> generate_response
-                             not eligible ----------------------------------> generate_response
-  REFUND_STATUS         -> refund_lookup -----------------------------------> generate_response
-  PRODUCT_INFORMATION,
-  GENERAL_SUPPORT       -> support_agent <-> support_tools (max 3 rounds) --> generate_response
-  HUMAN_ESCALATION,
-  repeated frustration  -> escalate ----------------------------------------> generate_response
-generate_response -> END
-```
-
-- **One model call classifies** the message (intent, order number, search query, frustration) using OpenAI structured outputs. Unclear or low-confidence messages get a clarifying question instead of an action.
-- **Cancelling needs an explicit yes.** `execute_action` can only be reached through `human_approval`, which pauses the run with a LangGraph interrupt. The general-support agent is never given the cancel tool.
-- **State is checkpointed to PostgreSQL** (schema `langgraph`) after every step, keyed by conversation id. That is the agent's memory across turns, and it is why a pending approval survives a restart.
-- **Replies are grounded.** The reply writer may only use what was looked up this turn and the retrieved passages, and cites passages as `[1]`. A policy question with no matching documentation is answered "I don't have that information" without calling a model.
-- **Failures end in a reply, not a hang.** Model calls are retried on transient errors; if a step still fails, the customer gets a fixed apology and the conversation carries on normally afterwards.
-- **Hybrid retrieval.** Policy search combines vector similarity with Postgres full-text search, merged by reciprocal rank fusion (it combines the two rankings, not raw scores). A passage sharing the question's exact words can surface even when its embedding scores lower. Results still need a minimum cosine similarity, so off-topic questions return nothing. The full-text column is generated by Postgres and indexed. Turn it off with `RAG_HYBRID=false`.
-- **The customer's token is never stored.** It travels inside an object in the run config, which LangGraph does not write to checkpoints.
-
-How a document becomes searchable:
-
-1. An admin uploads a file to `POST /api/knowledge/upload` (backend). It is stored in `UPLOAD_DIR` and recorded as `pending`.
-2. The backend calls `POST /agent/ingest` with the document id.
-3. The AI service reads the file, splits it into chunks, embeds them with OpenAI and writes them to `knowledge_chunks`, reporting `processing`, then `ready` or `failed` back to the backend.
-4. If it fails (for example the AI service was down), fix the cause and call `POST /api/knowledge/documents/:id/reprocess`.
-
-The agent's tools (`app/tools/`): `search_knowledge_base`, `list_my_orders`, `get_order_details`, `track_shipment`, `check_cancellation`, `check_refund_status`, `search_products`, `create_support_ticket`, `escalate_to_human` and `cancel_order`. The customer's identity is never a tool argument: it comes from the delegated token the backend issues per chat turn.
-
-## Frontend (`frontend/`)
-
-Next.js 16 (App Router, Cache Components) with TypeScript, Tailwind CSS 4, shadcn/ui on Base UI, TanStack Query and Recharts.
-
-```bash
-cd frontend
-npm install
-cp .env.example .env.local   # BACKEND_URL, defaults to http://localhost:4000
-npm run dev                  # http://localhost:3000 (backend and AI service must be running)
-```
-
-Sign in with the demo accounts from `npm run db:seed` (see above). Customers land on `/dashboard`, admins on `/admin`.
-
-| Area | Pages |
-|---|---|
-| Customer | `/dashboard`, `/chat` and `/chat/[id]` (streaming chat, citations, approve/decline card, escalation notice), `/orders`, `/orders/[id]` (tracking timeline, cancel, request refund), `/tickets` |
-| Admin | `/admin` (overview), `/admin/conversations[/id]` (transcripts with intent, tools, latency, tokens), `/admin/tickets`, `/admin/customers[/id]` (incl. refund review), `/admin/knowledge` (upload, processing status, reprocess, delete), `/admin/metrics` |
-
-How it fits together:
-
-- **One origin.** The browser only calls the frontend's own `/api/*`, which `next.config.ts` forwards to the backend, so the httpOnly session cookie just works. Chat responses stream through the same proxy.
-- **`proxy.ts`** redirects signed-out visitors to `/login` and keeps each role in its own area. It only reads the cookie to decide where to send people; the backend authorises every request.
-- **Pages are thin server files** (title + one client component). Data is fetched in the browser with TanStack Query through `services/*`, so no page reads cookies on the server. Pages whose URL has an `[id]` stream in behind `<Suspense>`, as Cache Components requires.
-- **Chat** (`hooks/use-chat.ts`) reads the server-sent events, shows the agent's status line while it works, appends tokens as they arrive, and moves the finished turn into the query cache. A pending approval survives a page reload.
-
-```
-frontend/
-├── app/                 routes: (auth)/, (customer)/, admin/; each page.tsx renders one component
-├── components/
-│   ├── chat/  orders/  tickets/  dashboard/  admin/  auth/   feature components
-│   ├── layout/          app shell (sidebar, mobile menu, user menu), navigation
-│   ├── shared/          status badges, empty/error states, pagination, stat cards
-│   ├── providers/       TanStack Query (incl. session-expiry redirect), tooltips, toasts
-│   └── ui/              shadcn/ui components
-├── hooks/               use-chat, use-current-user, use-debounced-value
-├── lib/                 api-client, query-keys, format
-├── services/            one module per backend resource
-├── types/api.ts         response shapes
-└── proxy.ts             route guard
-```
-
-| Command | What it does |
-|---|---|
-| `npm run dev` | Start with hot reload |
-| `npm run build` / `npm start` | Production build and serve |
-| `npm run lint` | ESLint |
-| `npm run typecheck` | Generate route types and type-check |
-
-## Production, testing and operations (Milestone 5)
-
-### Running the production stack
-
-Everything runs in containers behind Caddy, which serves HTTPS:
-
-```bash
-docker compose -f docker-compose.prod.yml up -d --build --wait             # migrations run first, automatically
-docker compose -f docker-compose.prod.yml --profile seed run --rm seed     # optional: demo data + sample policies
-```
-
-Only Caddy publishes ports (80/443). The backend's `/internal` API, the AI service, Postgres and Redis are reachable only inside the stack, and Caddy answers 404 for `/internal/*`. To try it locally next to the dev setup, use other ports: `HTTP_PORT=8080 HTTPS_PORT=8443 PUBLIC_URL=https://localhost:8443`, then open https://localhost:8443.
-
-Deploying to AWS EC2, backups and secret rotation: **[docs/deploy-ec2.md](docs/deploy-ec2.md)**.
-
-### Tests
-
-| Suite | Command | What it covers |
-|---|---|---|
-| Backend | `cd backend && npm test` | API, auth, ownership, idempotency, rate limits, chat proxy (99 tests) |
-| AI service | `cd ai-service && uv run pytest` | Ingestion, retrieval, tools, the agent graph, real OpenAI client code against a local stub (218 tests) |
-| Live OpenAI | `cd ai-service && uv run pytest -m live` | Embeddings, cited answers, the classifier and streaming against the real API (costs a little) |
-| End to end | `cd e2e && npm install && npx playwright install chromium && npm run all` | Builds the production images, starts the stack with a stub in place of OpenAI, runs 15 API tests and a browser test (chat + approval), then removes the stack |
-
-The end-to-end stack uses ports 8080/8443 and its own Docker project, so it can run alongside your dev setup.
-
-### Evaluations (`ai-service/evals/`)
-
-`dataset.jsonl` holds 59 conversation cases (the scenarios from the brief plus variants, multi-turn and prompt-injection attempts) and 14 retrieval checks. The runner sends each case through the public chat API as the demo customer, reads what the agent did from the admin API, and has an OpenAI model grade the reply against the evidence.
-
-```bash
-# Against a freshly seeded stack. It changes data (cancels order 1002); reseed afterwards.
-cd ai-service && uv run python -m evals.run_evals --base-url https://localhost:8443 --insecure
-uv run python -m evals.run_evals --only cancellation --no-judge     # a quick subset, no grading
-```
-
-Reports go to `ai-service/evals/reports/` (Markdown and JSON). The run fails if intent accuracy < 90%, tool selection < 90% or the hallucination rate > 5%.
-
-Last complete run (gpt-4.1-mini agent, gpt-4.1 grader):
-
-| Metric | Result |
-|---|---|
-| Intent accuracy | 100% |
-| Tool selection accuracy | 100% |
-| Tool execution success | 100% |
-| Asked for approval exactly when it should | 100% |
-| Escalated exactly when it should | 100% |
-| Cited an expected source | 100% |
-| Answer correctness (graded) | 100% |
-| Retrieval precision / recall | 63% / 92% |
-| Response time, median / 95th percentile | 2.5 s / 4.4 s |
-
-The hallucination rate is not yet trustworthy. In that run the grader counted greetings, questions and "order not found" statements as unsupported claims. The grader now classifies each statement and requires a quote it can check against the evidence, but that version has not completed a run yet. That run also had one retrieval miss: "price drop after purchase" style queries ranked the price-match FAQ below refund-policy passages. Hybrid search (below) was added to address it; it is tested, but has not yet been re-measured with real embeddings.
-
-### Continuous integration
-
-`.github/workflows/ci.yml` runs on every push to `main` and every pull request:
-
-- **backend**: typecheck, build and tests, against a Postgres service.
-- **ai-service**: lint, format check and tests (no OpenAI calls).
-- **frontend**: lint, typecheck and build.
-- **e2e**: builds the production images and runs the end-to-end suite.
-
-No secrets are needed. Live OpenAI tests and evals are run by hand.
-
-### Observability and security
-
-- **Logs.** JSON logs from the backend (pino) and the AI service (structlog). `X-Request-ID` follows a request from the browser through the backend and the AI service and back, and error responses include it as `requestId`.
-- **Per-turn records.** Every assistant turn records its intent, tools, malfunctioning tools, sources, tokens and latency. These feed the admin **Agent performance** page.
-- **Tracing.** Optional LangSmith tracing: `LANGSMITH_TRACING=true` plus `LANGSMITH_API_KEY`. It is off by default because it sends conversations to LangSmith.
-- **Access control.** Sessions are httpOnly, Secure (in production), SameSite cookies, and session secrets rotate with `JWT_SECRET_PREVIOUS`. Rate limits on the API, login, chat and uploads are configurable via `RATE_LIMIT_*`. helmet and strict CORS are on.
-- **AI service isolation.** It only talks to the backend with a shared service token plus a short-lived per-customer token. Its database role can touch `knowledge_chunks` and its own checkpoint schema only. Cancelling an order always needs the customer's explicit approval.
-- **Admin accounts** for a real deployment: `npm run user:create-admin` (see the deploy guide).
-
-## Status
-
-
-| Milestone | Scope | State |
-|---|---|---|
-| M0 | Repo and infrastructure | Done |
-| M1 | Node backend: schema, APIs, seed data | Done |
-| M2 | Python AI service: RAG and tools | Done |
-| M3 | LangGraph agent, approval flow, streaming chat | Done |
-| M4 | Frontend | Done |
-| M5 | Production readiness, evals, deployment | Done (EC2 deployment documented, not performed) |
